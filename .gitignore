@@ -1,0 +1,7 @@
+# Comic-Translate runtime (venv, downloaded source, fonts) - rebuilt automatically
+ct_runtime/
+workspace/
+__pycache__/
+*.pyc
+*.session
+*.session-journal
