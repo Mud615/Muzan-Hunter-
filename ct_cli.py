@@ -384,6 +384,82 @@ def plan_chunks(img_rgb, ratio=2.0, trigger=2.6):
 
 
 # ----------------------------------------------------------------------------
+# Fast OpenCV cleaner (replaces LaMa)
+# ----------------------------------------------------------------------------
+def cv_clean(img, mask, blks):
+    """Flat fill inside plain speech bubbles; inpaint + soft blur everywhere else."""
+    import cv2
+    out = img.copy()
+    m = (np.asarray(mask) > 0).astype(np.uint8)
+    if m.ndim == 3:
+        m = m[..., 0]
+    m = cv2.dilate(m, np.ones((3, 3), np.uint8), iterations=1)
+    bubbles = [b.xyxy[:4] for b in blks if getattr(b, "text_class", "") == "text_bubble"]
+    n, labels, stats, cents = cv2.connectedComponentsWithStats(m, 8)
+    H, W = m.shape
+    pad = 8
+    rest = np.zeros_like(m)
+    for i in range(1, n):
+        x, y, w, h = stats[i, :4]
+        x0, y0, x1, y1 = max(0, x - pad), max(0, y - pad), min(W, x + w + pad), min(H, y + h + pad)
+        comp = (labels[y0:y1, x0:x1] == i)
+        cx, cy = cents[i]
+        if any(a <= cx <= c and b <= cy <= d for a, b, c, d in bubbles):
+            near = cv2.dilate(comp.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+            ring = img[y0:y1, x0:x1][near & (m[y0:y1, x0:x1] == 0)]
+            if len(ring):
+                med = np.median(ring, axis=0)
+                if np.mean(np.all(np.abs(ring - med) < 25, axis=1)) > 0.8:   # plain background
+                    out[y0:y1, x0:x1][comp] = med.astype(np.uint8)
+                    continue
+        rest[y0:y1, x0:x1][comp] = 1
+    if rest.any():
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(rest, 8)
+        for i in range(1, n):
+            x, y, w, h = stats[i, :4]
+            x0, y0, x1, y1 = max(0, x - pad), max(0, y - pad), min(W, x + w + pad), min(H, y + h + pad)
+            comp = (labels[y0:y1, x0:x1] == i)
+            roi = np.ascontiguousarray(out[y0:y1, x0:x1])
+            filled = cv2.inpaint(roi, comp.astype(np.uint8) * 255, 3, cv2.INPAINT_TELEA)
+            soft = cv2.GaussianBlur(filled, (7, 7), 0)
+            out[y0:y1, x0:x1][comp] = soft[comp]
+    return out
+
+
+OSB_BLUR = {"light": 0.12, "medium": 0.22, "strong": 0.40}   # sigma as a share of text size
+
+
+def _osb_box(b, W, H):
+    x1, y1, x2, y2 = [int(v) for v in b.xyxy[:4]]
+    pad = 6
+    return max(0, x1 - pad), max(0, y1 - pad), min(W, x2 + pad), min(H, y2 + pad)
+
+
+def blur_osb(img, blks, level):
+    """KineMaster-style see-through blur patch, only over text outside speech bubbles."""
+    import cv2
+    out = img.copy()
+    H, W = img.shape[:2]
+    for b in blks:
+        x1, y1, x2, y2 = _osb_box(b, W, H)
+        w, h = x2 - x1, y2 - y1
+        if w < 2 or h < 2:
+            continue
+        sigma = max(3.0, min(w, h, 160) * OSB_BLUR[level])
+        m = int(sigma * 2)                       # blur with surrounding context
+        ax1, ay1, ax2, ay2 = max(0, x1 - m), max(0, y1 - m), min(W, x2 + m), min(H, y2 + m)
+        soft = cv2.GaussianBlur(np.ascontiguousarray(out[ay1:ay2, ax1:ax2]), (0, 0), sigma)
+        soft = soft[y1 - ay1:y2 - ay1, x1 - ax1:x2 - ax1]
+        alpha = np.zeros((h, w), np.float32)     # feathered edges
+        e = max(1, min(6, w // 4, h // 4))
+        alpha[e:h - e, e:w - e] = 1
+        alpha = cv2.GaussianBlur(alpha, (0, 0), e / 2 + 0.5)[..., None]
+        roi = out[y1:y2, x1:x2]
+        out[y1:y2, x1:x2] = (soft * alpha + roi * (1 - alpha) + 0.5).astype(np.uint8)
+    return out
+
+
+# ----------------------------------------------------------------------------
 # Pipeline
 # ----------------------------------------------------------------------------
 class Pipeline:
@@ -442,8 +518,20 @@ class Pipeline:
         t = time.time()
         try:
             mask = self.generate_mask(img, blks)
-            clean = self.call_inpaint(self.inpainter, img, mask, self.get_config(self.settings), blk_list=blks)
-            clean = self.imk.convert_scale_abs(clean)
+            level = self.cfg.get("osb_blur", "off")
+            osb = [b for b in blks if getattr(b, "text_class", "") != "text_bubble"] if level in OSB_BLUR else []
+            if osb:                                  # blur these instead of cleaning them
+                mask = mask.copy()
+                for b in osb:
+                    x1, y1, x2, y2 = _osb_box(b, img.shape[1], img.shape[0])
+                    mask[y1:y2, x1:x2] = 0
+            if self.cfg["inpainter"] == "OpenCV":
+                clean = cv_clean(img, mask, blks)
+            else:
+                clean = self.call_inpaint(self.inpainter, img, mask, self.get_config(self.settings), blk_list=blks)
+                clean = self.imk.convert_scale_abs(clean)
+            if osb:
+                clean = blur_osb(clean, osb, level)
         except Exception:
             fut.cancel()
             raise
