@@ -3,6 +3,7 @@
 # Reuses the repo's detector, OCR, mask + inpainting (ONNX / CPU); adds its own LLM
 # translator (any OpenAI-compatible API, Claude) and a PIL text renderer.
 # Usage: python ct_cli.py --repo DIR --input DIR --output DIR --config cfg.json [--report r.json]
+#   manual (no API): --mode ocr --state DIR --texts-out t.json   then   --mode render --state DIR --translations tr.json
 # The API key is read from the CT_API_KEY env var (never written to disk).
 import os, sys, re, io, json, time, glob, shutil, zipfile, base64, threading, traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +43,31 @@ Rules:
 - Sound effects (SFX) can be translated to a short equivalent or left as-is.
 - If a block is gibberish or only punctuation, return it unchanged.
 - You get a JSON object {{"block_0": "...", "block_1": "..."}}. Return ONLY a JSON object with the SAME keys and the translated text as values. No explanations, no markdown."""
+
+# Manual (JSON) mode: the translation is done by the user in a chat model, so the instructions travel
+# inside the JSON file that the bot sends out.
+MANUAL_SYSTEM_PROMPT = """You are an expert comic/manga translator. Translate {source} comic text into {target}.
+{rules}
+Rules:
+- The text was OCR'd from comic pages; it may contain typos. Infer the intended meaning.
+- Keep the tone, emotion, slang, jokes and character personality. Make it sound like real spoken dialogue, short and punchy for speech bubbles.
+- Sound effects (SFX) can be translated to a short equivalent or left as-is.
+- If a block is gibberish or only punctuation, copy the text unchanged into "translation".
+- You receive a JSON file with comic pages. Every block has an "id", the OCR "text" and a "type" ("bubble" = speech bubble, "other" = text outside bubbles / SFX). Write your translation of each block into its "translation" field.
+- Keep every id, every page and the whole structure exactly as it is. Do not add, remove, merge or split blocks. Never leave "translation" empty.
+- Read the whole file first and translate with the context of the neighbouring blocks and pages, so names, tone and flow stay consistent.
+- Return the COMPLETE JSON only (same structure, "instructions" and "job" included). Valid JSON, no explanations, no markdown code fences."""
+
+
+def build_system_text(cfg, manual=False):
+    sp = cfg.get("system_prompt") or (MANUAL_SYSTEM_PROMPT if manual else DEFAULT_SYSTEM_PROMPT)
+    text = sp.format(source=cfg["source_lang"] if cfg["source_lang"] != "Auto" else "the original language",
+                     target=cfg["target_lang"], rules=target_rules(cfg["target_lang"]))
+    if cfg.get("extra_context"):
+        text += "\n\nStory context / glossary (follow it):\n" + cfg["extra_context"]
+    if cfg.get("extra_rules"):
+        text += "\n\nExtra rules:\n" + cfg["extra_rules"]
+    return text
 
 # ----------------------------------------------------------------------------
 # Repo bootstrap
@@ -179,13 +205,7 @@ class LLMTranslator:
         self.key = cfg["api_key"]
         self.base = (cfg.get("custom_base_url") or PROVIDER_URLS.get(self.provider, "")).rstrip("/")
         self.history = []  # (src_json, out_json) of previous pages for consistency
-        sp = cfg.get("system_prompt") or DEFAULT_SYSTEM_PROMPT
-        self.system = sp.format(source=cfg["source_lang"] if cfg["source_lang"] != "Auto" else "the original language",
-                                target=cfg["target_lang"], rules=target_rules(cfg["target_lang"]))
-        if cfg.get("extra_context"):
-            self.system += "\n\nStory context / glossary (follow it):\n" + cfg["extra_context"]
-        if cfg.get("extra_rules"):
-            self.system += "\n\nExtra rules:\n" + cfg["extra_rules"]
+        self.system = build_system_text(cfg)
 
     def _user_text(self, src_json):
         parts = []
@@ -384,48 +404,8 @@ def plan_chunks(img_rgb, ratio=2.0, trigger=2.6):
 
 
 # ----------------------------------------------------------------------------
-# Fast OpenCV cleaner (replaces LaMa)
+# OSB transparent blur
 # ----------------------------------------------------------------------------
-def cv_clean(img, mask, blks):
-    """Flat fill inside plain speech bubbles; inpaint + soft blur everywhere else."""
-    import cv2
-    out = img.copy()
-    m = (np.asarray(mask) > 0).astype(np.uint8)
-    if m.ndim == 3:
-        m = m[..., 0]
-    m = cv2.dilate(m, np.ones((3, 3), np.uint8), iterations=1)
-    bubbles = [b.xyxy[:4] for b in blks if getattr(b, "text_class", "") == "text_bubble"]
-    n, labels, stats, cents = cv2.connectedComponentsWithStats(m, 8)
-    H, W = m.shape
-    pad = 8
-    rest = np.zeros_like(m)
-    for i in range(1, n):
-        x, y, w, h = stats[i, :4]
-        x0, y0, x1, y1 = max(0, x - pad), max(0, y - pad), min(W, x + w + pad), min(H, y + h + pad)
-        comp = (labels[y0:y1, x0:x1] == i)
-        cx, cy = cents[i]
-        if any(a <= cx <= c and b <= cy <= d for a, b, c, d in bubbles):
-            near = cv2.dilate(comp.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
-            ring = img[y0:y1, x0:x1][near & (m[y0:y1, x0:x1] == 0)]
-            if len(ring):
-                med = np.median(ring, axis=0)
-                if np.mean(np.all(np.abs(ring - med) < 25, axis=1)) > 0.8:   # plain background
-                    out[y0:y1, x0:x1][comp] = med.astype(np.uint8)
-                    continue
-        rest[y0:y1, x0:x1][comp] = 1
-    if rest.any():
-        n, labels, stats, _ = cv2.connectedComponentsWithStats(rest, 8)
-        for i in range(1, n):
-            x, y, w, h = stats[i, :4]
-            x0, y0, x1, y1 = max(0, x - pad), max(0, y - pad), min(W, x + w + pad), min(H, y + h + pad)
-            comp = (labels[y0:y1, x0:x1] == i)
-            roi = np.ascontiguousarray(out[y0:y1, x0:x1])
-            filled = cv2.inpaint(roi, comp.astype(np.uint8) * 255, 3, cv2.INPAINT_TELEA)
-            soft = cv2.GaussianBlur(filled, (7, 7), 0)
-            out[y0:y1, x0:x1][comp] = soft[comp]
-    return out
-
-
 OSB_BLUR = {"light": 0.12, "medium": 0.22, "strong": 0.40}   # sigma as a share of text size
 
 
@@ -463,8 +443,12 @@ def blur_osb(img, blks, level):
 # Pipeline
 # ----------------------------------------------------------------------------
 class Pipeline:
-    def __init__(self, cfg):
+    """mode: "auto"   = detect + OCR + LLM translate + clean + render (API providers)
+             "ocr"    = manual pass 1: detect + OCR only, state saved to disk
+             "render" = manual pass 2: clean + render from saved state + user's translations"""
+    def __init__(self, cfg, mode="auto"):
         self.cfg = cfg
+        self.mode = mode
         bootstrap(cfg["repo_dir"], cfg.get("backend", "onnx"))
         from modules.detection.factory import DetectionEngineFactory
         from modules.ocr.processor import OCRProcessor
@@ -475,32 +459,49 @@ class Pipeline:
         from modules.rendering.render import get_best_render_area
         from modules.detection.script_detection import ScriptDetector
         import imkit as imk
+        self._DetectionEngineFactory, self._OCRProcessor, self._ScriptDetector = \
+            DetectionEngineFactory, OCRProcessor, ScriptDetector
         self.imk = imk
         self.settings = HeadlessSettings(cfg)
         self.main = HeadlessMain(self.settings)
         t = time.time()
-        print("[ct] loading detector...", flush=True)
-        self.detector = DetectionEngineFactory.create_engine(self.settings, "RT-DETR-v2", cfg.get("backend", "onnx"))
-        self.ocr = OCRProcessor()
-        self.ocr.initialize(self.main, cfg["source_lang"])
-        self.inpainter = InpaintingHandler(self.main)
+        self.detector = self.ocr = self.script_detector = None
+        if mode in ("auto", "ocr"):
+            self._load_analysis()
+        self.inpainter = None
+        if mode in ("auto", "render"):
+            print("[ct] loading inpainter...", flush=True)
+            self.inpainter = InpaintingHandler(self.main)
         self.call_inpaint = call_inpaint_image
         self.get_config = get_config
         self.generate_mask = generate_mask
         self.sort_blk_list = sort_blk_list
         self.best_area = get_best_render_area
-        self.script_detector = ScriptDetector() if cfg["source_lang"] == "Auto" else None
-        self.translator = LLMTranslator(cfg)
+        self.translator = LLMTranslator(cfg) if mode == "auto" else None
         self.pool = ThreadPoolExecutor(max_workers=2)
         print(f"[ct] models ready in {time.time()-t:.1f}s", flush=True)
 
-    def process_image(self, img):
+    def _load_analysis(self):
+        """Detector + OCR (loaded lazily in render mode, only if the saved state can't be reused)."""
+        if self.detector is not None:
+            return
+        print("[ct] loading detector + OCR...", flush=True)
+        self.detector = self._DetectionEngineFactory.create_engine(
+            self.settings, "RT-DETR-v2", self.cfg.get("backend", "onnx"))
+        self.ocr = self._OCRProcessor()
+        self.ocr.initialize(self.main, self.cfg["source_lang"])
+        self.script_detector = self._ScriptDetector() if self.cfg["source_lang"] == "Auto" else None
+
+    # -- stage 1: detect + OCR --------------------------------------------------
+    def analyze_image(self, img):
+        """-> (blocks with .text, timings). Deterministic for the same image."""
+        self._load_analysis()
         T = {}
         t = time.time()
         blks = self.detector.detect(img)
         T["detect"] = time.time() - t
         if not blks:
-            return img, [], T
+            return [], T
         if self.script_detector:
             self.script_detector.annotate_blocks(img, blks)
         t = time.time()
@@ -508,6 +509,30 @@ class Pipeline:
         blks = self.sort_blk_list(blks, self.cfg["source_lang"] == "Japanese")
         T["ocr"] = time.time() - t
         blks = [b for b in blks if b.text and any(ch.isalnum() for ch in b.text)]
+        return blks, T
+
+    # -- stage 2: mask + inpaint (+ OSB blur) -----------------------------------
+    def clean_image(self, img, blks):
+        mask = self.generate_mask(img, blks)
+        level = self.cfg.get("osb_blur", "off")
+        osb = [b for b in blks if getattr(b, "text_class", "") != "text_bubble"] if level in OSB_BLUR else []
+        if osb:                                  # blur these instead of cleaning them
+            mask = mask.copy()
+            for b in osb:
+                x1, y1, x2, y2 = _osb_box(b, img.shape[1], img.shape[0])
+                mask[y1:y2, x1:x2] = 0
+        if mask.any():
+            clean = self.call_inpaint(self.inpainter, img, mask, self.get_config(self.settings), blk_list=blks)
+            clean = self.imk.convert_scale_abs(clean)
+        else:                                    # everything on this page is being blurred
+            clean = img.copy()
+        if osb:
+            clean = blur_osb(clean, osb, level)
+        return clean
+
+    def process_image(self, img):
+        T = {}
+        blks, T = self.analyze_image(img)
         if not blks:
             return img, [], T
         texts = {f"block_{i}": b.text for i, b in enumerate(blks)}
@@ -517,21 +542,7 @@ class Pipeline:
         fut = self.pool.submit(self.translator.translate, texts, img)
         t = time.time()
         try:
-            mask = self.generate_mask(img, blks)
-            level = self.cfg.get("osb_blur", "off")
-            osb = [b for b in blks if getattr(b, "text_class", "") != "text_bubble"] if level in OSB_BLUR else []
-            if osb:                                  # blur these instead of cleaning them
-                mask = mask.copy()
-                for b in osb:
-                    x1, y1, x2, y2 = _osb_box(b, img.shape[1], img.shape[0])
-                    mask[y1:y2, x1:x2] = 0
-            if self.cfg["inpainter"] == "OpenCV":
-                clean = cv_clean(img, mask, blks)
-            else:
-                clean = self.call_inpaint(self.inpainter, img, mask, self.get_config(self.settings), blk_list=blks)
-                clean = self.imk.convert_scale_abs(clean)
-            if osb:
-                clean = blur_osb(clean, osb, level)
+            clean = self.clean_image(img, blks)
         except Exception:
             fut.cancel()
             raise
@@ -561,6 +572,48 @@ class Pipeline:
             for k, v in T.items():
                 TT[k] = TT.get(k, 0.0) + v
         return np.concatenate(outs, axis=0), all_blks, TT
+
+    # -- manual mode ------------------------------------------------------------
+    def chunks_for(self, img):
+        if not self.cfg.get("split_strips", True):
+            return [(0, img.shape[0])]
+        return plan_chunks(img, float(self.cfg.get("chunk_ratio", 2.0)))
+
+    def ocr_page(self, img):
+        """Manual pass 1 for one page -> (chunks, [blocks per chunk], timings)."""
+        chunks = self.chunks_for(img)
+        per_chunk, TT = [], {}
+        for (y0, y1) in chunks:
+            blks, T = self.analyze_image(np.ascontiguousarray(img[y0:y1]))
+            per_chunk.append(blks)
+            for k, v in T.items():
+                TT[k] = TT.get(k, 0.0) + v
+        return chunks, per_chunk, TT
+
+    def render_from_state(self, img, meta, per_chunk, tr):
+        """Manual pass 2 for one page. tr = {block id: translation}. Blocks without a translation are
+        left untouched (not cleaned) so the page never ends up with an empty bubble."""
+        ids = [b["id"] for b in meta["blocks"]]
+        chunks = [(c["y0"], c["y1"]) for c in meta["chunks"]]
+        k, skipped, outs = 0, 0, []
+        for (y0, y1), blks in zip(chunks, per_chunk):
+            sub = np.ascontiguousarray(img[y0:y1])
+            keep = []
+            for b in blks:
+                text = str(tr.get(ids[k]) or "").strip()
+                k += 1
+                if text:
+                    b.translation = text
+                    keep.append(b)
+                else:
+                    skipped += 1
+            if keep:
+                clean = self.clean_image(sub, keep)
+                self.best_area(keep, sub, clean)
+                outs.append(render_page(clean, keep, self.cfg))
+            else:
+                outs.append(sub)
+        return (outs[0] if len(outs) == 1 else np.concatenate(outs, axis=0)), skipped, k
 
 
 def _save(arr, dst, cfg):
@@ -633,6 +686,161 @@ def run_dir(cfg, in_dir, out_dir, report_path=None):
     return 0
 
 
+# ----------------------------------------------------------------------------
+# Manual (JSON) mode: pass 1 = detect + OCR -> JSON for the user, pass 2 = clean + render
+# ----------------------------------------------------------------------------
+def _list_images(in_dir):
+    return sorted([f for f in os.listdir(in_dir) if f.lower().endswith(IMG_EXT)], key=natural_key)
+
+
+def _read_rgb(pipe, p):
+    img = pipe.imk.read_image(p)
+    if img.ndim == 2:
+        img = np.stack([img] * 3, -1)
+    return img[..., :3]
+
+
+def _write_json(path, obj):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+
+
+def run_ocr_dir(cfg, in_dir, state_dir, texts_out, report_path=None):
+    """Manual pass 1. Writes <state_dir>/<page>.meta.json (+ .pkl with the detected blocks) per page and
+    texts_out = the JSON the user translates."""
+    import pickle
+    Image.MAX_IMAGE_PIXELS = None
+    files = _list_images(in_dir)
+    if not files:
+        print("[ct] no images found", flush=True)
+        return 2
+    os.makedirs(state_dir, exist_ok=True)
+    try:
+        pipe = Pipeline(cfg, "ocr")
+    except Exception as e:
+        traceback.print_exc()
+        print(f"[ct] ENGINE INIT FAILED (models download / dependency problem): {e}", flush=True)
+        return 5
+    n, fails, times, pages = len(files), [], [], []
+    prefix = f"f{int(cfg.get('file_index', 1))}_" if int(cfg.get("total_files", 1)) > 1 else ""
+    for i, rel in enumerate(files, 1):
+        t0, status, T = time.time(), "ok", {}
+        meta = {"page": rel, "chunks": [], "blocks": [], "pickled": False}
+        try:
+            img = _read_rgb(pipe, os.path.join(in_dir, rel))
+            chunks, per_chunk, T = pipe.ocr_page(img)
+            meta["chunks"] = [{"y0": int(a), "y1": int(b)} for a, b in chunks]
+            k = 0
+            for blks in per_chunk:
+                for b in blks:
+                    k += 1
+                    meta["blocks"].append({
+                        "id": f"{prefix}p{i}_b{k}", "text": b.text.strip(),
+                        "type": "bubble" if getattr(b, "text_class", "") == "text_bubble" else "other"})
+            pkl = os.path.join(state_dir, rel + ".pkl")
+            try:
+                with open(pkl, "wb") as f:
+                    pickle.dump(per_chunk, f, protocol=4)
+                meta["pickled"] = True
+            except Exception as e:           # render pass will re-detect instead (deterministic)
+                print(f"[ct] note: could not pickle blocks of {rel}: {e}", flush=True)
+                if os.path.exists(pkl):
+                    os.remove(pkl)
+        except Exception as e:
+            status = f"ERROR: {e}"
+            fails.append((rel, str(e)[:300]))
+            meta = {"page": rel, "chunks": [], "blocks": [], "pickled": False, "error": str(e)[:300]}
+            if cfg.get("debug"):
+                traceback.print_exc()
+        _write_json(os.path.join(state_dir, rel + ".meta.json"), meta)   # also the progress marker
+        pages.append({"page": rel, "blocks": [dict(b, translation="") for b in meta["blocks"]]})
+        dt = time.time() - t0
+        times.append(dt)
+        avg = sum(times) / len(times)
+        stages = " ".join(f"{k}:{v:.1f}s" for k, v in T.items())
+        print(f"[ct] OCR {i}/{n} {rel} | {dt:.1f}s ({stages}) | blocks:{len(meta['blocks'])} | avg {avg:.1f}s | "
+              f"ETA {avg*(n-i)/60:.1f}m | {status}", flush=True)
+    _write_json(texts_out, {"instructions": build_system_text(cfg, manual=True),
+                            "job": cfg.get("job", {}), "pages": pages})
+    if report_path:
+        _write_json(report_path, {"pages": n, "failed": fails, "fatal": None,
+                                  "blocks": sum(len(p["blocks"]) for p in pages)})
+    if fails and len(fails) == n:
+        print("[ct] ALL pages failed. Last error: " + fails[-1][1], flush=True)
+        return 3
+    if fails:
+        print(f"[ct] WARNING: {len(fails)}/{n} page(s) failed OCR and will stay untranslated", flush=True)
+    return 0
+
+
+def run_render_dir(cfg, in_dir, out_dir, state_dir, translations_path, report_path=None):
+    """Manual pass 2. translations_path = flat JSON {block id: translated text}."""
+    import pickle
+    Image.MAX_IMAGE_PIXELS = None
+    files = _list_images(in_dir)
+    if not files:
+        print("[ct] no images found", flush=True)
+        return 2
+    os.makedirs(out_dir, exist_ok=True)
+    with open(translations_path, encoding="utf-8") as f:
+        tr = json.load(f)
+    try:
+        pipe = Pipeline(cfg, "render")
+    except Exception as e:
+        traceback.print_exc()
+        print(f"[ct] ENGINE INIT FAILED (models download / dependency problem): {e}", flush=True)
+        return 5
+    n, fails, times, log = len(files), [], [], {}
+    for i, rel in enumerate(files, 1):
+        p, dst = os.path.join(in_dir, rel), os.path.join(out_dir, rel)
+        t0, status, skipped, total = time.time(), "ok", 0, 0
+        try:
+            mp = os.path.join(state_dir, rel + ".meta.json")
+            if not os.path.exists(mp):
+                raise RuntimeError("no pass-1 data for this page")
+            with open(mp, encoding="utf-8") as f:
+                meta = json.load(f)
+            if not meta["blocks"]:                      # nothing detected (or OCR failed): keep the page
+                shutil.copy(p, dst)
+                status = "no text" if not meta.get("error") else "kept original (OCR had failed)"
+            else:
+                img = _read_rgb(pipe, p)
+                per_chunk = None
+                pkl = os.path.join(state_dir, rel + ".pkl")
+                if meta.get("pickled") and os.path.exists(pkl):
+                    try:
+                        with open(pkl, "rb") as f:
+                            per_chunk = pickle.load(f)
+                    except Exception as e:
+                        print(f"[ct] note: saved blocks of {rel} unreadable ({e}), re-detecting", flush=True)
+                if per_chunk is None:                   # fallback: detection + OCR are deterministic
+                    _, per_chunk, _ = pipe.ocr_page(img)
+                if sum(len(c) for c in per_chunk) != len(meta["blocks"]):
+                    raise RuntimeError("block count differs from pass 1")
+                out, skipped, total = pipe.render_from_state(img, meta, per_chunk, tr)
+                _save(out, dst, cfg)
+            log[rel] = [{"id": b["id"], "src": b["text"], "tr": tr.get(b["id"], "")} for b in meta["blocks"]]
+        except Exception as e:
+            status = f"ERROR: {e}"
+            fails.append((rel, str(e)[:300]))
+            if cfg.get("debug"):
+                traceback.print_exc()
+            shutil.copy(p, dst)          # keep the chapter complete: original page
+        dt = time.time() - t0
+        times.append(dt)
+        avg = sum(times) / len(times)
+        print(f"[ct] {i}/{n} {rel} | {dt:.1f}s | blocks:{total} untranslated:{skipped} | avg {avg:.1f}s | "
+              f"ETA {avg*(n-i)/60:.1f}m | {status}", flush=True)
+    if report_path:
+        _write_json(report_path, {"pages": n, "failed": fails, "fatal": None, "texts": log})
+    if fails and len(fails) == n:
+        print("[ct] ALL pages failed. Last error: " + fails[-1][1], flush=True)
+        return 3
+    if fails:
+        print(f"[ct] WARNING: {len(fails)}/{n} page(s) failed and were kept untranslated", flush=True)
+    return 0
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser()
@@ -641,6 +849,11 @@ def main():
     ap.add_argument("--output", required=True)
     ap.add_argument("--config", required=True)
     ap.add_argument("--report", default=None)
+    ap.add_argument("--mode", choices=["auto", "ocr", "render"], default="auto",
+                    help="auto = LLM translate | ocr = manual pass 1 | render = manual pass 2")
+    ap.add_argument("--state", default=None, help="manual mode: dir for pass-1 data (written by ocr, read by render)")
+    ap.add_argument("--texts-out", default=None, help="ocr mode: JSON file for the user to translate")
+    ap.add_argument("--translations", default=None, help="render mode: flat JSON {block id: translation}")
     a = ap.parse_args()
     with open(a.config, encoding="utf-8") as f:
         cfg = json.load(f)
@@ -650,8 +863,12 @@ def main():
     import warnings, logging
     warnings.filterwarnings("ignore")
     logging.getLogger().setLevel(logging.ERROR)
-    sys.exit(run_dir(cfg, os.path.abspath(a.input), os.path.abspath(a.output),
-                     os.path.abspath(a.report) if a.report else None))
+    ab = lambda x: os.path.abspath(x) if x else None
+    if a.mode == "ocr":
+        sys.exit(run_ocr_dir(cfg, ab(a.input), ab(a.state), ab(a.texts_out), ab(a.report)))
+    if a.mode == "render":
+        sys.exit(run_render_dir(cfg, ab(a.input), ab(a.output), ab(a.state), ab(a.translations), ab(a.report)))
+    sys.exit(run_dir(cfg, ab(a.input), ab(a.output), ab(a.report)))
 
 
 if __name__ == "__main__":
