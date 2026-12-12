@@ -84,6 +84,21 @@ PROVIDERS = [MANUAL_PROVIDER, "Google", "OpenAI", "Anthropic", "SpaceXAI", "Deep
 
 def is_manual(cfg):
     return cfg.get("provider") == MANUAL_PROVIDER
+
+# Manual Mode Settings (menu shows only while the provider is "Manual (JSON)")
+#   per_chapter = every uploaded file (chapter) gets its own JSON, you send each translated JSON back
+#   all_in_one  = ALL uploaded chapters go into ONE JSON, you translate it once and send ONE JSON back
+MANUAL_BATCH_MODES = [
+    ("📄 Single Chapter File (1 JSON per file)", "per_chapter"),
+    ("📚 Batch: All Chapters in 1 JSON", "all_in_one"),
+]
+MANUAL_BATCH_DEFAULT = "per_chapter"
+# These Comic-Translate settings only talk to an LLM API, so they do nothing in Manual mode (hidden there)
+API_ONLY_FIELDS = {"ct_send_image", "ct_context_pages", "ct_temperature", "ct_retries"}
+
+def manual_batch_mode(cfg):
+    v = cfg.get("manual_batch_mode")
+    return v if v in dict((c, l) for l, c in MANUAL_BATCH_MODES) else MANUAL_BATCH_DEFAULT
 # Old provider names saved in user_settings.json -> new names (auto-migrated in get_user_config)
 PROVIDER_RENAMES = {"Gemini": "Google", "xAI": "SpaceXAI"}
 OUTPUT_FORMATS = [
@@ -148,7 +163,10 @@ def default_config():
         "output_format": "zip",
         "content_type": "manhwa",
         "content_type_label": "🍥 Manhwa (long strip)",
-        
+
+        # Manual (JSON) mode settings
+        "manual_batch_mode": MANUAL_BATCH_DEFAULT,
+
         # Prompts
         "system_prompt_name": DEFAULT_SYSTEM_PROMPT_NAME,
         "system_prompt_text": DEFAULT_SYSTEM_PROMPT_TEXT,
@@ -288,6 +306,10 @@ def kb_main_menu(cfg=None):
         [InlineKeyboardButton("🔡 Font Track", callback_data="menu_font")],
         [InlineKeyboardButton("🅲 Comic-Translate Settings", callback_data="xf_group_ct")],
         [InlineKeyboardButton("⚙️ Provider & API", callback_data="menu_api")],
+    ]
+    if cfg is not None and is_manual(cfg):      # new menu appears only when the provider is Manual
+        rows.append([InlineKeyboardButton("✍️ Manual Mode Settings", callback_data="menu_manual")])
+    rows += [
         [InlineKeyboardButton("📝 Prompt Library", callback_data="menu_prompt")],
         [InlineKeyboardButton("📦 Output Format", callback_data="menu_output")],
         [InlineKeyboardButton("💾 Backup (Import/Export JSON)", callback_data="menu_backup")],
@@ -396,8 +418,20 @@ def _fmt_field_value(key):
         return str(v)
     return _get
 
-def kb_field_group_menu(cfg, group):
+def group_keys(cfg, group):
+    """Fields shown for a group. In Manual mode the API-only ones (image to LLM, context, temperature, retries) are hidden."""
     keys = FIELD_GROUPS[group]
+    if is_manual(cfg):
+        keys = [k for k in keys if k not in API_ONLY_FIELDS]
+    return keys
+
+def group_note(cfg):
+    if is_manual(cfg):
+        return "\n_(API-only options - image to LLM, context pages, temperature, retries - are hidden in Manual mode.)_"
+    return ""
+
+def kb_field_group_menu(cfg, group):
+    keys = group_keys(cfg, group)
     rows = []
     for key in keys:
         meta = FIELD_REGISTRY[key]
@@ -455,13 +489,15 @@ def api_menu_text(cfg):
         return ("⚙️ **Provider & API Configuration**\n\n"
                 "✍️ **Manual (JSON) mode** - no API, URL, key or model needed.\n"
                 "The bot OCRs your pages and sends you a JSON file. Translate it in any chat model, "
-                "send the translated JSON back, and the bot cleans + renders the pages.")
+                "send the translated JSON back, and the bot cleans + renders the pages.\n\n"
+                "Batch mode and other manual options: **✍️ Manual Mode Settings**.")
     return "⚙️ **Provider & API Configuration**"
 
 def kb_api_menu(cfg):
     if is_manual(cfg):
         return InlineKeyboardMarkup([
             [InlineKeyboardButton(f"Provider: {cfg['provider']}", callback_data="api_provider_open")],
+            [InlineKeyboardButton("✍️ Manual Mode Settings", callback_data="menu_manual")],
             [InlineKeyboardButton("🔙 Main Menu", callback_data="main_menu")],
         ])
     return InlineKeyboardMarkup([
@@ -471,6 +507,23 @@ def kb_api_menu(cfg):
         [InlineKeyboardButton(f"Model ID: {cfg['model_name'] or 'not set'}", callback_data="api_field_model_name")],
         [InlineKeyboardButton("🔙 Main Menu", callback_data="main_menu")],
     ])
+
+def manual_menu_text(cfg):
+    cur = next((l for l, c in MANUAL_BATCH_MODES if c == manual_batch_mode(cfg)), "")
+    return ("✍️ **Manual Mode Settings**\n\n"
+            "**Batch mode** - how the JSON is handled when you upload 2+ chapter files:\n\n"
+            "📄 **Single Chapter File** - every uploaded file gets its own JSON. You translate each one and send each back.\n\n"
+            "📚 **All Chapters in 1 JSON** - all uploaded chapters go into ONE JSON. You translate it once and send ONE JSON back; "
+            "the bot then renders every chapter and sends them one by one.\n\n"
+            f"Current: `{cur}`")
+
+def kb_manual_menu(cfg):
+    rows = []
+    for label, code in MANUAL_BATCH_MODES:
+        mark = "✅ " if manual_batch_mode(cfg) == code else ""
+        rows.append([InlineKeyboardButton(f"{mark}{label}", callback_data=f"mbatchset_{code}")])
+    rows.append([InlineKeyboardButton("🔙 Main Menu", callback_data="main_menu")])
+    return InlineKeyboardMarkup(rows)
 
 def kb_provider_select(cfg):
     rows = []
@@ -837,7 +890,7 @@ async def handle_callbacks(client, query: CallbackQuery):
     if data.startswith("xf_group_"):
         group = data[len("xf_group_"):]
         title = FIELD_GROUP_TITLES.get(group, group)
-        await safe_edit(query.message, f"{title}\nTap a setting to change it.", reply_markup=kb_field_group_menu(cfg, group))
+        await safe_edit(query.message, f"{title}\nTap a setting to change it.{group_note(cfg)}", reply_markup=kb_field_group_menu(cfg, group))
         return
 
     # ---- Extended settings: open a specific field editor ----
@@ -879,7 +932,7 @@ async def handle_callbacks(client, query: CallbackQuery):
     # ---- Extended settings: reset whole group ----
     if data.startswith("xf_reset_"):
         group = data[len("xf_reset_"):]
-        for key in FIELD_GROUPS[group]:
+        for key in group_keys(cfg, group):      # hidden API-only fields are left untouched in Manual mode
             cfg[key] = None
         await save_user_config(user_id)
         await safe_answer(query, "Group reset to Original/Default")
@@ -888,7 +941,40 @@ async def handle_callbacks(client, query: CallbackQuery):
         return
 
 
+    # ---- Manual Mode Settings menu ----
+    if data == "menu_manual":
+        await safe_edit(query.message, manual_menu_text(cfg), reply_markup=kb_manual_menu(cfg))
+        return
+
+    if data.startswith("mbatchset_"):
+        code = data[len("mbatchset_"):]
+        if code not in dict((c, l) for l, c in MANUAL_BATCH_MODES):
+            await safe_answer(query, "Unknown batch mode.", show_alert=True)
+            return
+        cfg["manual_batch_mode"] = code
+        await save_user_config(user_id)
+        label = next(l for l, c in MANUAL_BATCH_MODES if c == code)
+        await safe_answer(query, f"Batch mode: {label}")
+        await safe_edit(query.message, manual_menu_text(cfg), reply_markup=kb_manual_menu(cfg))
+        return
+
     # ---- Manual (JSON) mode buttons ----
+    if data == "mrenderall":
+        mj = manual_jobs.get(user_id)
+        if not mj or not mj.get("batch") or all(e["status"] == "done" for e in mj["files"].values()):
+            await safe_answer(query, "Nothing to render.", show_alert=True)
+            return
+        if any(e["status"] == "rendering" for e in mj["files"].values()):
+            await safe_answer(query, "Already rendering.", show_alert=True)
+            return
+        await safe_edit(query.message, "🖌 Starting pass 2 for all files...")
+        run_job(manual_render_batch(client, user_id, query.message), query.message, user_id)
+        return
+
+    if data == "mmissingall":
+        await manual_send_missing_all(client, query, user_id)
+        return
+
     if data.startswith("mrender_"):
         idx = int(data.split("_", 1)[1])
         mj = manual_jobs.get(user_id)
@@ -1639,7 +1725,9 @@ async def execute_manga_pipeline(client, status_msg: Message, user_id: int):
     resume_from = paused_jobs.pop(user_id, {}).get("stopped_at_file") or 1
     manual = is_manual(cfg)
     mj = {"token": secrets.token_hex(3), "job_root": job_root, "total_files": total_files,
-          "files": {}, "lock": asyncio.Lock()} if manual else None
+          "files": {}, "lock": asyncio.Lock(),
+          # batch = all chapters in ONE json (only meaningful with 2+ uploaded files)
+          "batch": manual_batch_mode(cfg) == "all_in_one" and total_files > 1} if manual else None
 
     for file_idx, source_message in enumerate(files, start=1):
         if file_idx < resume_from:
@@ -1816,6 +1904,16 @@ async def execute_manga_pipeline(client, status_msg: Message, user_id: int):
             return
         manual_jobs[user_id] = mj
         nums = ", ".join(str(i) for i in sorted(mj["files"]))
+        if mj["batch"]:
+            await send_batch_json(client, status_msg.chat.id, mj)
+            await safe_edit(
+                status_msg,
+                f"✅ **Pass 1 done** - {len(mj['files'])} chapter(s) (file(s): {nums}) packed into **ONE JSON**.\n"
+                f"✍️ Translate that JSON in your chat model, then send the translated `.json` back here. "
+                f"The bot cleans + renders every chapter and sends them one by one.\n\n"
+                f"`/cancel` discards this job."
+            )
+            return
         await safe_edit(
             status_msg,
             f"✅ **Pass 1 done** (file(s): {nums}).\n"
@@ -2083,19 +2181,22 @@ async def manual_pass1(client, status_msg, user_id, cfg, mj, source_message, fil
         await client.send_message(source_message.chat.id,
                                   f"⚠️ File {file_idx}/{total_files} (`{base}`): no text found, skipped.")
         return "skip"
-    json_path = os.path.join(job_root, f"{base} - translate.json")
-    shutil.copy(texts_path, json_path)
     note = comic_report_note(report)
-    await client.send_document(
-        source_message.chat.id, document=json_path,
-        caption=(f"📝 **File {file_idx}/{total_files} · Pass 1 done**\n"
-                 f"🖼 Pages: `{total_images}` · 🔤 Text blocks: `{len(expected)}`{note}\n\n"
-                 f"1️⃣ Give this JSON to your chat model (the instructions are inside it).\n"
-                 f"2️⃣ Send the translated JSON back here as a file.")
-    )
+    if not mj.get("batch"):
+        json_path = os.path.join(job_root, f"{base} - translate.json")
+        shutil.copy(texts_path, json_path)
+        await client.send_document(
+            source_message.chat.id, document=json_path,
+            caption=(f"📝 **File {file_idx}/{total_files} · Pass 1 done**\n"
+                     f"🖼 Pages: `{total_images}` · 🔤 Text blocks: `{len(expected)}`{note}\n\n"
+                     f"1️⃣ Give this JSON to your chat model (the instructions are inside it).\n"
+                     f"2️⃣ Send the translated JSON back here as a file.")
+        )
+    # (batch mode: nothing is sent per file - one combined JSON is sent after the last file)
     mj["files"][file_idx] = {
         "source_message": source_message, "input_dir": input_dir, "state_dir": state_dir,
         "total_images": total_images, "json": data, "expected": expected, "tr": {}, "status": "waiting",
+        "name": base, "ocr_note": note,
     }
     return "ok"
 
@@ -2117,6 +2218,9 @@ async def handle_manual_json(client, message: Message, user_id: int, mj):
         await message.reply_text(
             "❌ Couldn't find any translated blocks in that file (" + (note or "no `translation` fields") + ").\n"
             "Send the JSON your chat model returned - same structure, `translation` filled in.")
+        return
+    if mj.get("batch"):
+        await handle_manual_batch_json(client, message, user_id, mj, header, trs, note)
         return
     idx = pick_manual_file(mj, header, trs)
     if idx == "stale":
@@ -2238,6 +2342,8 @@ async def manual_render_file(client, user_id, idx, status_msg):
         manual_jobs.pop(user_id, None)
         shutil.rmtree(job_root, ignore_errors=True)
         await safe_edit(status_msg, f"✅ **All {len(mj['files'])} file(s) translated and sent!**")
+    elif mj.get("batch"):
+        await safe_edit(status_msg, f"✅ File {idx} done and sent. {len(left)} more file(s) to render...")
     else:
         await safe_edit(status_msg, f"✅ File {idx} done. Still waiting for the translated JSON of file(s): "
                                     + ", ".join(str(i) for i in sorted(left)))
@@ -2260,6 +2366,165 @@ async def manual_send_missing(client, query, user_id, idx):
     await client.send_document(query.message.chat.id, document=path,
                                caption=f"📄 File {idx}: the {n} block(s) still missing. Translate it and send it back - "
                                        f"it is merged with what you already sent.")
+
+# ---------- Manual batch mode: ALL chapters in ONE json ----------
+BATCH_NOTE = (
+    "\n\nBATCH FILE: this JSON holds several chapters inside \"chapters\" (each one has its own \"file\", \"name\" and \"pages\"). "
+    "Translate EVERY chapter of this one file. Keep the \"chapters\" structure, every \"file\" number, \"name\", page and block \"id\" "
+    "exactly as they are, and return the COMPLETE JSON. The chapters are in reading order - use the earlier chapters as context "
+    "for names, tone and flow in the later ones."
+)
+
+def _batch_header(mj):
+    files = sorted(mj["files"])
+    return {"token": mj["token"], "batch": True, "total_files": mj["total_files"],
+            "files": [{"file": i, "name": mj["files"][i].get("name") or f"file_{i:03d}"} for i in files]}
+
+def build_batch_json(mj):
+    files = sorted(mj["files"])
+    first = mj["files"][files[0]]["json"]
+    return {
+        "instructions": (first.get("instructions") or "") + BATCH_NOTE,
+        "job": _batch_header(mj),
+        "chapters": [{"file": i, "name": mj["files"][i].get("name") or f"file_{i:03d}",
+                      "pages": mj["files"][i]["json"]["pages"]} for i in files],
+    }
+
+async def send_batch_json(client, chat_id, mj):
+    data = build_batch_json(mj)
+    path = os.path.join(mj["job_root"], f"All {len(mj['files'])} chapters - translate.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    pages = sum(e["total_images"] for e in mj["files"].values())
+    blocks = sum(len(e["expected"]) for e in mj["files"].values())
+    notes = "".join(f"\n• File {i}: {e['ocr_note'].strip().lstrip('⚠️ ').strip()}"
+                    for i, e in sorted(mj["files"].items()) if e.get("ocr_note"))
+    await client.send_document(
+        chat_id, document=path,
+        caption=(f"📚 **Batch · Pass 1 done**\n"
+                 f"📖 Chapters: `{len(mj['files'])}` · 🖼 Pages: `{pages}` · 🔤 Text blocks: `{blocks}`"
+                 f"{(chr(10) + '⚠️ OCR notes:' + notes) if notes else ''}\n\n"
+                 f"1️⃣ Give this ONE JSON to your chat model (the instructions are inside it).\n"
+                 f"2️⃣ Send the translated JSON back here as a file."))
+
+def apply_batch_translations(mj, trs):
+    """Hand every translated block to the chapter it belongs to (block ids are unique across files). -> blocks added/changed."""
+    added = 0
+    for entry in mj["files"].values():
+        if entry["status"] in ("done", "rendering"):
+            continue
+        for bid, text in trs.items():
+            if bid in entry["expected"]:
+                text = (text or "").strip()
+                if text:
+                    if entry["tr"].get(bid) != text:
+                        added += 1
+                    entry["tr"][bid] = text
+    return added
+
+def batch_missing_total(mj):
+    return sum(len(manual_missing(e)) for e in mj["files"].values() if e["status"] != "done")
+
+def build_batch_missing_json(mj):
+    chapters = []
+    for idx in sorted(mj["files"]):
+        e = mj["files"][idx]
+        if e["status"] == "done":
+            continue
+        pages = build_missing_json(e)["pages"]
+        if pages:
+            chapters.append({"file": idx, "name": e.get("name") or f"file_{idx:03d}", "pages": pages})
+    first = mj["files"][sorted(mj["files"])[0]]["json"]
+    return {"instructions": (first.get("instructions") or "") + BATCH_NOTE, "job": _batch_header(mj), "chapters": chapters}
+
+def kb_batch_missing(n_missing):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"▶️ Render all now ({n_missing} stay original)", callback_data="mrenderall")],
+        [InlineKeyboardButton("📄 Get JSON of the missing blocks", callback_data="mmissingall")],
+    ])
+
+def batch_progress_text(mj, limit=25):
+    lines = []
+    for n, idx in enumerate(sorted(mj["files"])):
+        e = mj["files"][idx]
+        total = len(e["expected"])
+        have = total if e["status"] == "done" else total - len(manual_missing(e))
+        icon = "✅" if have == total else "⏳"
+        if n < limit:
+            lines.append(f"{icon} File {idx} · {e.get('name') or ''}: {have}/{total}")
+    if len(mj["files"]) > limit:
+        lines.append(f"... +{len(mj['files']) - limit} more file(s)")
+    return "\n".join(lines)
+
+async def handle_manual_batch_json(client, message, user_id, mj, header, trs, note):
+    """The user sent a translated JSON while a batch (all chapters in 1 JSON) job is waiting."""
+    if isinstance(header, dict) and header.get("token") and header.get("token") != mj["token"]:
+        await message.reply_text("❌ That JSON belongs to an older job (token mismatch). "
+                                 "Use the JSON file from the current job, or `/cancel` and start again.")
+        return
+    if any(e["status"] == "rendering" for e in mj["files"].values()):
+        await message.reply_text("⏳ The chapters are rendering right now - wait for them to finish.")
+        return
+    if not any(bid in e["expected"] for e in mj["files"].values() for bid in trs):
+        await message.reply_text("❌ None of the block ids in that file belong to this job. "
+                                 "Make sure the model kept every `id` and the `job` header unchanged.")
+        return
+    added = apply_batch_translations(mj, trs)
+    if not added:
+        await message.reply_text("❌ No new translated blocks in that JSON (empty `translation` fields, "
+                                 "or those chapters were already sent).")
+        return
+    missing = batch_missing_total(mj)
+    total = sum(len(e["expected"]) for e in mj["files"].values() if e["status"] != "done")
+    extra = f"\n⚠️ {note}." if note else ""
+    if missing:
+        await message.reply_text(
+            f"📥 Batch: got **{added}** translation(s) - **{total - missing}/{total}** blocks done, "
+            f"**{missing}** missing.{extra}\n\n{batch_progress_text(mj)}\n\n"
+            f"Send another JSON with the rest, or render now (missing blocks keep their original text).",
+            reply_markup=kb_batch_missing(missing))
+        return
+    n_files = sum(1 for e in mj["files"].values() if e["status"] != "done")
+    status = await message.reply_text(f"📥 Batch: all **{total}** blocks translated.{extra}\n"
+                                      f"🖌 Starting pass 2 for {n_files} file(s)...")
+    run_job(manual_render_batch(client, user_id, status), status, user_id)
+
+async def manual_render_batch(client, user_id, status_msg):
+    """Pass 2 for every chapter of the batch, one after the other (each one is sent as soon as it is rendered)."""
+    mj = manual_jobs.get(user_id)
+    if not mj:
+        await safe_edit(status_msg, "❌ No manual job found. Start again with `/translate`.")
+        return
+    for idx in sorted(mj["files"]):
+        entry = mj["files"][idx]
+        if entry["status"] == "done":
+            continue
+        await manual_render_file(client, user_id, idx, status_msg)
+        if entry["status"] != "done":      # failed / cancelled: stop here, keep everything, let the user retry
+            left = [i for i, e in mj["files"].items() if e["status"] != "done"]
+            await client.send_message(
+                status_msg.chat.id,
+                f"⚠️ Batch stopped at file {idx} ({len(left)} file(s) not finished). Your translations are kept - "
+                f"tap below to continue, or `/cancel` to discard the job.",
+                reply_markup=kb_batch_missing(batch_missing_total(mj)))
+            return
+
+async def manual_send_missing_all(client, query, user_id):
+    mj = manual_jobs.get(user_id)
+    if not mj or not mj.get("batch"):
+        await safe_answer(query, "No manual job found.", show_alert=True)
+        return
+    missing = build_batch_missing_json(mj)
+    if not missing["chapters"]:
+        await safe_answer(query, "Nothing is missing.", show_alert=True)
+        return
+    path = os.path.join(mj["job_root"], "All chapters - missing blocks.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(missing, f, ensure_ascii=False, indent=1)
+    n = sum(len(p["blocks"]) for c in missing["chapters"] for p in c["pages"])
+    await client.send_document(query.message.chat.id, document=path,
+                               caption=f"📄 The {n} block(s) still missing (in {len(missing['chapters'])} chapter(s)). "
+                                       f"Translate it and send it back - it is merged with what you already sent.")
 
 async def handle_job_cancelled(client, status_msg, user_id, translated_dir, file_idx=None, total_files=None, ordered_map=None):
     paused_jobs[user_id] = {
