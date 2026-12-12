@@ -1,16 +1,13 @@
 import os
 
 # On CPU-only runners (e.g. GitHub Actions hosted runners, typically 2-4
-# vCPUs), torch/OpenBLAS/MKL/Paddle each default to spawning as many threads
-# as there are visible cores. When several of these libraries are active in
-# the same process (as they are during OCR: torch for the VLM, Paddle for
-# YOLO), this causes severe thread oversubscription/contention that can make
-# a single model.generate() call appear to hang indefinitely, even though
-# nothing is actually deadlocked - it's just extreme scheduling thrash.
-# Capping thread counts up front (before torch/paddle are imported anywhere,
-# including in the main.py subprocess this script launches, which inherits
-# this environment) avoids that failure mode. Override via env if a given
-# deployment has more cores to spare.
+# vCPUs), onnxruntime/OpenBLAS/MKL/torch each default to spawning as many
+# threads as there are visible cores. When several of these libraries are
+# active at once, this causes severe thread oversubscription/contention that
+# can make a single call appear to hang indefinitely, even though nothing is
+# actually deadlocked. Capping thread counts up front (the Comic-Translate
+# subprocess inherits this environment) avoids that failure mode. Override
+# via env if a given deployment has more cores to spare.
 for _thread_env_var in (
     "OMP_NUM_THREADS",
     "MKL_NUM_THREADS",
@@ -23,11 +20,11 @@ for _thread_env_var in (
 import re
 import sys
 import json
+import secrets
 import shutil
 import zipfile
 import asyncio
 import subprocess
-import io
 from pathlib import Path
 
 # Tall manhwa/webtoon strips routinely exceed
@@ -78,25 +75,17 @@ TARGET_LANGS = [
     ("Urdu", "Urdu"), ("Hindi", "Hindi"), ("French", "French"), ("Spanish", "Spanish"),
 ]
 
-PROVIDERS = ["Google", "OpenAI", "Anthropic", "SpaceXAI", "Meta Model", "DeepSeek", "Z.ai", "Moonshot AI",
-             "Xiaomi MiMo", "QwenCloud", "OpenCode", "OpenRouter", "OpenAI-Compatible"]
+# Manual mode = no API at all: bot sends the OCR text as a JSON file, the user translates it in any
+# chat model and sends the translated JSON back (see "Manual (JSON) mode" section further down).
+MANUAL_PROVIDER = "Manual (JSON)"
+# API providers Comic-Translate can talk to (must match CT_PROVIDERS below) + the manual mode
+PROVIDERS = [MANUAL_PROVIDER, "Google", "OpenAI", "Anthropic", "SpaceXAI", "DeepSeek", "Z.ai", "Moonshot AI",
+             "QwenCloud", "OpenCode", "OpenRouter", "OpenAI-Compatible"]
+
+def is_manual(cfg):
+    return cfg.get("provider") == MANUAL_PROVIDER
 # Old provider names saved in user_settings.json -> new names (auto-migrated in get_user_config)
 PROVIDER_RENAMES = {"Gemini": "Google", "xAI": "SpaceXAI"}
-# Env vars MangaTranslator reads the API key from, per provider (same table as the Colab notebook)
-PROVIDER_KEY_ENVS = {
-    "Google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "SpaceXAI": ("SPACEXAI_API_KEY", "XAI_API_KEY"),
-    "Meta Model": ("META_MODEL_API_KEY",), "Moonshot AI": ("MOONSHOT_API_KEY",),
-    "Xiaomi MiMo": ("MIMO_API_KEY",), "Z.ai": ("ZAI_API_KEY",),
-}
-def provider_key_envs(provider):
-    return PROVIDER_KEY_ENVS.get(provider, (provider.upper().replace("-", "_").replace(" ", "_") + "_API_KEY",))
-def apply_provider_key_env(env, cfg):
-    """Export cfg['api_key'] under every env var name the selected provider's SDK may read."""
-    key = (cfg.get("api_key") or "").strip()
-    if key:
-        for n in provider_key_envs(cfg.get("provider", "")):
-            env[n] = key
-
 OUTPUT_FORMATS = [
     ("ZIP Package", "zip"), ("CBZ Archive", "cbz"),
     ("PDF Document", "pdf"), ("Raw Images", "img"),
@@ -140,9 +129,10 @@ def _save_all_settings(data):
     USERS_FILE.write_text(json.dumps(data, indent=2))
 
 user_settings = _load_all_settings()
-pending_files = {}   
-active_jobs = {}      
-awaiting_reply = {}   
+pending_files = {}
+active_jobs = {}
+awaiting_reply = {}
+manual_jobs = {}      # user_id -> manual-mode job waiting for the user's translated JSON(s)
 
 def default_config():
     return {
@@ -165,57 +155,7 @@ def default_config():
         "user_prompt_name": DEFAULT_USER_PROMPT_NAME,
         "user_prompt_text": DEFAULT_USER_PROMPT_TEXT,
 
-
-        # UI Modifiable Flags (Appearance, Detect)
-        "min_font_size": None, "max_font_size": None, "auto_vertical_text": None,
-        "line_spacing_mult": None,
-        "use_ligatures": None, "hyphenate_before_scaling": None,
-        "hyphenation_min_word_length": None, "badness_exponent": None, "padding_pixels": None,
-        "supersampling_factor": None, "detach_trailing_punctuation": None,
-        "confidence": None, "conjoined_confidence": None, "panel_confidence": None,
-        "seg_model": None, "conjoined_detection": None,
-        "ocr_method": None, "osb_enabled": True,
-
-        # ALL OTHER main.py flags mapped for JSON Import/Export
-        "temperature": None, "top_p": None, "top_k": None, "max_tokens": None,
-        "translation_mode": None, "reasoning_effort": None, "effort": None, 
-        "verbosity": None, "reading_direction": None, "enable_web_search": None,
-        "enable_code_execution": None, "use_custom_sampling": None, "media_resolution": None,
-        "media_resolution_bubbles": None, "media_resolution_context": None, "image_detail": None,
-        "send_full_page_context": None, "parallel_requests": None, "batch_parallel_within_pages": None,
-        "batch_previous_context_images": None, "batch_previous_context_texts": None,
-        "retry_failed_once": None, "overlap_llm_with_inpaint": None,
-        "use_otsu_threshold": None, "thresholding_value": None, "roi_shrink_px": None, 
-        "inpaint_colored_bubbles": None, "whiteout_conjoined_bubbles": None,
-        "resize_method": None, "image_upscale_mode": None, "image_upscale_factor": None,
-        "auto_scale": None, "jpeg_quality": None, "png_compression": None,
-        "bubble_min_side_pixels": None, "context_image_max_side_pixels": None,
-        "verbose": None, "cpu": None, "cleaning_only": None, "upscaling_only": None, "test_mode": None,
-        "osb_inpainting_method": None, "osb_inpainting_backend": None, "osb_inpainting_steps": None,
-        "osb_sdnq_quant": None, "osb_sdnq_low_vram": None,
-        "osb_sdcpp_cache_mode": None, "osb_sdcpp_diffusion_quant": None, "osb_sdcpp_text_encoder_quant": None,
-        "osb_upscale_small_crops": None, "osb_group_inpainting_regions": None,
-        "osb_preserve_art": None, "osb_luminance_correction": None, "osb_kontext_residual_threshold": None,
-        "osb_seed": None, "osb_max_font_size": None, "osb_min_font_size": None, "osb_use_ligatures": None,
-        "osb_outline_ratio": None, "osb_line_spacing_mult": None, "osb_padding_pixels": None,
-        "osb_auto_vertical_text": None, "osb_vertical_line_spacing_mult": None, "osb_vertical_font_size_mult": None,
-        "osb_bbox_expansion_width": None, "osb_bbox_expansion_height": None,
-        "osb_render_expansion_narrow": None, "osb_render_expansion_tiny": None,
-        "osb_render_expansion_aspect_threshold": None, "osb_render_expansion_area_threshold": None,
-        "osb_text_box_proximity_ratio": None, "osb_confidence": None,
-        "osb_caption_boxes_only": None, "osb_recover_missed_text": None, "osb_filter_false_positives": None,
-        "osb_follow_tilt": None, "osb_min_area_ignore_ratio": None, "osb_min_side_pixels": None,
-
-        # ---- New in the updated MangaTranslator ----
-        "service_tier": None, "opencode_tier": None, "ocr_correction": None, "ero_doujinshi_mode": None,
-        "force_cache_translations": None, "batch_terminology_memory": None, "batch_glossary_file": None,
-        "image_upscale_model": None, "text_segmentation": None, "use_panel_sorting": None,
-        "scale_threshold_to_background": None, "split_long_strips": None, "core_output_format": None,
-        "auto_font_size": None, "auto_font_size_scale": None,
-        "vertical_line_spacing_mult": None, "vertical_font_size_mult": None, "hf_cache": None,
-
-        # ---- Engine selector + Comic-Translate (CPU) settings ----
-        "engine": "manga",   # "manga" = MangaTranslator (original) | "comic" = Comic-Translate (ONNX/CPU)
+        # ---- Comic-Translate (CPU) settings ----
         "ct_inpainter": None, "ct_osb_blur": None, "ct_hd_strategy": None, "ct_resize_limit": None,
         "ct_context_pages": None, "ct_send_image": None, "ct_temperature": None, "ct_retries": None,
         "ct_split_strips": None, "ct_chunk_ratio": None, "ct_upper_case": None,
@@ -231,12 +171,23 @@ def get_user_config(user_id):
     else:
         defaults = default_config()
         cfg = user_settings[uid]
+        changed = False
         if cfg.get("provider") in PROVIDER_RENAMES:
             cfg["provider"] = PROVIDER_RENAMES[cfg["provider"]]
-            _save_all_settings(user_settings)
+            changed = True
+        if cfg.get("provider") not in PROVIDERS:
+            cfg["provider"] = defaults["provider"]
+            changed = True
         missing = {k: v for k, v in defaults.items() if k not in cfg}
         if missing:
             cfg.update(missing)
+            changed = True
+        # drop leftover keys from the removed MangaTranslator engine
+        stale = [k for k in cfg if k not in defaults]
+        for k in stale:
+            cfg.pop(k, None)
+            changed = True
+        if changed:
             _save_all_settings(user_settings)
     return user_settings[uid]
 
@@ -331,43 +282,17 @@ auth_filter_cb = filters.create(auth_check_cb)
 
 # ================= Keyboard Builders =================
 def kb_main_menu(cfg=None):
-    comic = cfg is not None and cfg.get("engine") == "comic"
-    eng_name = "Comic-Translate (CPU)" if comic else "MangaTranslator"
     rows = [
-        [InlineKeyboardButton(f"🔧 Engine: {eng_name}", callback_data="menu_engine")],
         [InlineKeyboardButton("📚 Content Type", callback_data="menu_content_type")],
         [InlineKeyboardButton("🌐 Language Settings", callback_data="menu_lang")],
         [InlineKeyboardButton("🔡 Font Track", callback_data="menu_font")],
-    ]
-    if comic:
-        rows.append([InlineKeyboardButton("🅲 Comic-Translate Settings", callback_data="xf_group_ct")])
-    else:
-        rows.append([InlineKeyboardButton("🎨 Appearance", callback_data="menu_appearance")])
-        if cfg is not None and cfg.get("content_type") != "novel":
-            rows.append([InlineKeyboardButton("🎯 Detection Settings", callback_data="menu_detection")])
-        rows += [
-            [InlineKeyboardButton("🧠 Generation Settings", callback_data="xf_group_generation")],
-            [InlineKeyboardButton("🧹 Cleaning & Upscaling", callback_data="xf_group_cleaning")],
-            [InlineKeyboardButton("🔤 Rendering", callback_data="xf_group_rendering")],
-            [InlineKeyboardButton("⚙️ Batch & Performance", callback_data="xf_group_batch")],
-        ]
-        if cfg is not None and cfg.get("osb_enabled", True):
-            rows.append([InlineKeyboardButton("🫧 OSB Tuning", callback_data="xf_group_osb")])
-    rows += [
+        [InlineKeyboardButton("🅲 Comic-Translate Settings", callback_data="xf_group_ct")],
         [InlineKeyboardButton("⚙️ Provider & API", callback_data="menu_api")],
         [InlineKeyboardButton("📝 Prompt Library", callback_data="menu_prompt")],
         [InlineKeyboardButton("📦 Output Format", callback_data="menu_output")],
         [InlineKeyboardButton("💾 Backup (Import/Export JSON)", callback_data="menu_backup")],
     ]
     return InlineKeyboardMarkup(rows)
-
-def kb_engine_menu(cfg):
-    comic = cfg.get("engine") == "comic"
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"{'' if comic else '✅ '}MangaTranslator (original)", callback_data="engset_manga")],
-        [InlineKeyboardButton(f"{'✅ ' if comic else ''}Comic-Translate (CPU / ONNX)", callback_data="engset_comic")],
-        [InlineKeyboardButton("🔙 Main Menu", callback_data="main_menu")],
-    ])
 
 def kb_content_type_select(cfg):
     rows = []
@@ -414,273 +339,11 @@ def kb_font_menu(cfg):
     rows.append([InlineKeyboardButton("🔙 Main Menu", callback_data="main_menu")])
     return InlineKeyboardMarkup(rows)
 
-def kb_appearance_menu(cfg):
-    rows = [
-        [InlineKeyboardButton("🔡 Font & Sizing", callback_data="menu_appear_font")],
-        [InlineKeyboardButton("📐 Layout & Quality", callback_data="menu_appear_layout")],
-        [InlineKeyboardButton("♻️ Reset All to Original/Default", callback_data="appear_reset_all")],
-        [InlineKeyboardButton("🔙 Main Menu", callback_data="main_menu")],
-    ]
-    return InlineKeyboardMarkup(rows)
-
-def _appear_val_label(cfg, field, default_display):
-    v = cfg.get(field)
-    return f"Original/Default ({default_display})" if v is None else str(v)
-
-def kb_appear_font_menu(cfg):
-    min_fs = _appear_val_label(cfg, "min_font_size", "8")
-    max_fs = _appear_val_label(cfg, "max_font_size", "32")
-    ls_mult = _appear_val_label(cfg, "line_spacing_mult", "1.0")
-    lig = cfg.get("use_ligatures")
-    lig_label = "Original/Default (Off)" if lig is None else ("✅ On" if lig else "❌ Off")
-    avt = cfg.get("auto_vertical_text")
-    avt_label = "Original/Default (On)" if avt is None else ("✅ On" if avt else "❌ Off")
-
-    rows = [
-        [InlineKeyboardButton(f"🔡 Min Font Size (px): {min_fs}", callback_data="appear_field_min_font_size")],
-        [InlineKeyboardButton(f"🔠 Max Font Size (px): {max_fs}", callback_data="appear_field_max_font_size")],
-        [InlineKeyboardButton(f"📏 Line Spacing: {ls_mult}", callback_data="appear_field_line_spacing_mult")],
-        [InlineKeyboardButton(f"🔗 Ligatures: {lig_label}", callback_data="appear_bool_use_ligatures")],
-        [InlineKeyboardButton(f"↕️ Auto-Vertical Text: {avt_label}", callback_data="appear_bool_auto_vertical_text")],
-        [InlineKeyboardButton("🔙 Back", callback_data="menu_appearance")],
-    ]
-    return InlineKeyboardMarkup(rows)
-
-def kb_appear_layout_menu(cfg):
-    padding = _appear_val_label(cfg, "padding_pixels", "4.0")
-    supersample = _appear_val_label(cfg, "supersampling_factor", "4")
-    badness = _appear_val_label(cfg, "badness_exponent", "3.0")
-    hyphen_len = _appear_val_label(cfg, "hyphenation_min_word_length", "8")
-    hyph_scale = cfg.get("hyphenate_before_scaling")
-    hyph_scale_label = "Original/Default (On)" if hyph_scale is None else ("✅ On" if hyph_scale else "❌ Off")
-    detach_punct = cfg.get("detach_trailing_punctuation")
-    detach_punct_label = "Original/Default (On)" if detach_punct is None else ("✅ On" if detach_punct else "❌ Off")
-
-    rows = [
-        [InlineKeyboardButton(f"📦 Bubble Padding (px): {padding}", callback_data="appear_field_padding_pixels")],
-        [InlineKeyboardButton(f"✨ Supersampling (1-4): {supersample}", callback_data="appear_field_supersampling_factor")],
-        [InlineKeyboardButton(f"📊 Line Badness Exponent: {badness}", callback_data="appear_field_badness_exponent")],
-        [InlineKeyboardButton(f"🔤 Hyphenation Min Word Length: {hyphen_len}", callback_data="appear_field_hyphenation_min_word_length")],
-        [InlineKeyboardButton(f"✂️ Hyphenate Before Scaling: {hyph_scale_label}", callback_data="appear_bool_hyphenate_before_scaling")],
-        [InlineKeyboardButton(f"❗ Detach Trailing Punctuation: {detach_punct_label}", callback_data="appear_bool_detach_trailing_punctuation")],
-        [InlineKeyboardButton("🔙 Back", callback_data="menu_appearance")],
-    ]
-    return InlineKeyboardMarkup(rows)
-
-APPEAR_BOOL_LABELS = {
-    "use_ligatures": ("Ligatures", "menu_appear_font"),
-    "auto_vertical_text": ("Auto-Vertical Text", "menu_appear_font"),
-    "subpixel_rendering": ("Subpixel Rendering", "menu_appear_layout"),
-    "hyphenate_before_scaling": ("Hyphenate Before Scaling", "menu_appear_layout"),
-    "detach_trailing_punctuation": ("Detach Trailing Punctuation", "menu_appear_layout"),
-    "match_original_style": ("Copy Original Text Style", "menu_appearance"),
-    "detect_glow": ("Detect Glow/Halo", "menu_appearance"),
-}
-
-# Extra explanation shown above the On/Off keyboard for settings whose effect is
-# not obvious from the name alone.
-APPEAR_BOOL_HINTS = {
-    "match_original_style": (
-        "Reads the original text's colour and font size from the page — "
-        "speech bubbles and outside text both — then renders the "
-        "translation in that same style, fitted to the original "
-        "bubble/region size.\n\n"
-        "Anything that can't be measured cleanly falls back to the normal "
-        "settings, so a page never breaks because of this."
-    ),
-    "detect_glow": (
-        "Checks whether the original text had a soft glow/halo around it "
-        "(e.g. a coloured blur behind title-card lettering) and, if so, "
-        "reproduces that glow's colour and size behind the translation.\n\n"
-        "This is separate from the fixed Outline Width setting: outline "
-        "always draws the same hard-edged stroke everywhere, while this "
-        "only draws a halo where the original page actually had one, and "
-        "matches its colour automatically."
-    ),
-}
-
-def kb_appear_bool_select(cfg, field):
-    val = cfg.get(field)
-    def mark(v): return "✅ " if val == v else ""
-    _, back_target = APPEAR_BOOL_LABELS.get(field, ("Setting", "menu_appearance"))
-    rows = [
-        [InlineKeyboardButton(f"{mark(True)}On", callback_data=f"appearboolset_{field}_on")],
-        [InlineKeyboardButton(f"{mark(False)}Off", callback_data=f"appearboolset_{field}_off")],
-        [InlineKeyboardButton(f"{'✅ ' if val is None else ''}Original/Default", callback_data=f"appearboolset_{field}_default")],
-        [InlineKeyboardButton("🔙 Back", callback_data=back_target)],
-    ]
-    return InlineKeyboardMarkup(rows)
-
-FONT_HINTING_OPTIONS = ["none", "slight", "normal", "full"]
-
-def kb_font_hinting_select(cfg):
-    current = cfg.get("font_hinting")
-    rows = []
-    for opt in FONT_HINTING_OPTIONS:
-        mark = "✅ " if current == opt else ""
-        rows.append([InlineKeyboardButton(f"{mark}{opt}", callback_data=f"hintingset_{opt}")])
-    rows.append([InlineKeyboardButton(f"{'✅ ' if current is None else ''}Original/Default (none)", callback_data="hintingset_default")])
-    rows.append([InlineKeyboardButton("🔙 Back", callback_data="menu_appear_font")])
-    return InlineKeyboardMarkup(rows)
-
-# ================= Detection Settings Keyboards (YOLO/OCR) =================
-SEG_MODEL_OPTIONS = ["rfdetr", "sam2", "sam3"]
-OCR_METHOD_OPTIONS = ["LLM", "baberu-ocr", "hayai-ocr-v2.5-nova", "manga-ocr", "paddleocr-vl-1.6"]
-OCR_METHOD_LABELS = {
-    "LLM": "LLM (vision model)",
-    "baberu-ocr": "Baberu OCR (local)",
-    "hayai-ocr-v2.5-nova": "Hayai OCR v2.5 Nova (local)",
-    "manga-ocr": "manga-ocr (Japanese only)",
-    "paddleocr-vl-1.6": "PaddleOCR-VL 1.6 (VLM, slow on CPU)",
-}
-OSB_INPAINTING_METHODS = ["fibo2_edit_turbo", "flux3_klein", "qwen_image_2_1_turbo", "flux_klein_9b",
-                          "flux_klein_4b", "flux_kontext", "opencv", "none"]
-TRANSLATION_MODE_OPTIONS = ["one-step", "two-step"]
-
-# ================= Value Validation (prevents invalid CLI args reaching main.py) =================
-# Mirrors the argparse `choices=[...]` in MangaTranslator/main.py. Any cfg value that
-# isn't in these sets (e.g. from a hand-edited or stale imported JSON file) gets
-# reset to None (= engine default) instead of being passed to the CLI and crashing
-# the whole job with "invalid choice: '...'".
-VALID_CHOICES = {
-    "translation_mode": set(TRANSLATION_MODE_OPTIONS),
-    "seg_model": set(SEG_MODEL_OPTIONS),
-    "ocr_method": set(OCR_METHOD_OPTIONS),
-    "reading_direction": {"rtl", "ltr"},
-    "reasoning_effort": {"max", "xhigh", "high", "medium", "low", "minimal", "none"},
-    "effort": {"max", "xhigh", "high", "medium", "low"},
-    "verbosity": {"high", "medium", "low"},
-    "media_resolution": {"auto", "high", "medium", "low"},
-    "media_resolution_bubbles": {"auto", "high", "medium", "low"},
-    "media_resolution_context": {"auto", "high", "medium", "low"},
-    "image_detail": {"auto", "original", "high", "low"},
-    "resize_method": {"model", "model_lite", "lanczos", "none"},
-    "image_upscale_model": {"model", "model_lite"},
-    "service_tier": {"standard", "flex", "priority"},
-    "opencode_tier": {"zen", "go", "OpenCode Zen", "OpenCode Go"},
-    "core_output_format": {"auto", "png", "jpeg"},
-    "image_upscale_mode": {"off", "initial", "final"},
-    "osb_inpainting_method": set(OSB_INPAINTING_METHODS),
-    "osb_inpainting_backend": {"default", "sdnq", "sdcpp"},
-    "osb_sdnq_quant": {"default", "8bit", "4bit"},
-    "osb_sdcpp_cache_mode": {"spectrum", "step-skip", "none"},
-}
-
-def sanitize_cfg_values(cfg):
-    """Reset any cfg field to None (engine default) if it holds a value that isn't
-    a legal choice for that field's CLI flag. Returns [(field, bad_value), ...] that
-    were cleared, so the caller can tell the user exactly what was wrong."""
-    cleared = []
-    for field, allowed in VALID_CHOICES.items():
-        val = cfg.get(field)
-        if val is not None and val not in allowed:
-            cleared.append((field, val))
-            cfg[field] = None
-    return cleared
-
-# ================= Extended Settings Registry (auto-derived from main.py argparse) =================
-# Every field here mirrors an actual --flag in MangaTranslator/main.py exactly (type, default,
-# choices), so values entered through these menus can never desync from what the engine accepts.
+# ================= Extended Settings Registry (Comic-Translate) =================
+# Every field feeds ct_cli.py through build_comic_command(). Menus are generated from this table.
 FIELD_REGISTRY = {
-    'temperature': {'group': 'generation', 'label': '🌡 Temperature', 'vtype': 'val', 'argtype': 'float', 'default': 0.1, 'choices': None, 'hint': '0.0-2.0'},
-    'top_p': {'group': 'generation', 'label': '🎯 Top P', 'vtype': 'val', 'argtype': 'float', 'default': 0.95, 'choices': None, 'hint': '0.0-1.0'},
-    'top_k': {'group': 'generation', 'label': '🔢 Top K', 'vtype': 'val', 'argtype': 'int', 'default': 1, 'choices': None, 'hint': 'positive integer'},
-    'max_tokens': {'group': 'generation', 'label': '📏 Max Tokens', 'vtype': 'val', 'argtype': 'int', 'default': None, 'choices': None, 'hint': '2048-32768'},
-    'use_custom_sampling': {'group': 'generation', 'label': '🎛 Custom Sampling', 'vtype': 'bool_invert', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'verbosity': {'group': 'generation', 'label': '💬 Verbosity', 'vtype': 'val', 'argtype': 'str', 'default': 'low', 'choices': ['high', 'medium', 'low'], 'hint': None},
-    'reading_direction': {'group': 'generation', 'label': '↔️ Reading Direction', 'vtype': 'val', 'argtype': 'str', 'default': 'rtl', 'choices': ['rtl', 'ltr'], 'hint': None},
-    'enable_web_search': {'group': 'generation', 'label': '🌐 Web Search', 'vtype': 'bool_true', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'enable_code_execution': {'group': 'generation', 'label': '💻 Code Execution', 'vtype': 'bool_true', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'media_resolution': {'group': 'generation', 'label': '🖼 Media Resolution', 'vtype': 'val', 'argtype': 'str', 'default': 'auto', 'choices': ['auto', 'high', 'medium', 'low'], 'hint': None},
-    'media_resolution_bubbles': {'group': 'generation', 'label': '🫧 Media Resolution (Bubbles)', 'vtype': 'val', 'argtype': 'str', 'default': 'auto', 'choices': ['auto', 'high', 'medium', 'low'], 'hint': None},
-    'media_resolution_context': {'group': 'generation', 'label': '📄 Media Resolution (Context)', 'vtype': 'val', 'argtype': 'str', 'default': 'auto', 'choices': ['auto', 'high', 'medium', 'low'], 'hint': None},
-    'image_detail': {'group': 'generation', 'label': '🔍 Image Detail', 'vtype': 'val', 'argtype': 'str', 'default': 'auto', 'choices': ['auto', 'original', 'high', 'low'], 'hint': None},
-    'send_full_page_context': {'group': 'generation', 'label': '📃 Send Full Page Context', 'vtype': 'bool_invert', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'inpaint_colored_bubbles': {'group': 'cleaning', 'label': '🎨 Inpaint Colored Bubbles', 'vtype': 'bool_true', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'use_otsu_threshold': {'group': 'cleaning', 'label': '⬜ Use Otsu Threshold', 'vtype': 'bool_true', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'thresholding_value': {'group': 'cleaning', 'label': '🎚 Thresholding Value', 'vtype': 'val', 'argtype': 'int', 'default': 200, 'choices': None, 'hint': '0-255'},
-    'roi_shrink_px': {'group': 'cleaning', 'label': '📐 ROI Shrink (px)', 'vtype': 'val', 'argtype': 'int', 'default': 5, 'choices': None, 'hint': '0-10'},
-    'whiteout_conjoined_bubbles': {'group': 'cleaning', 'label': '⬜ Whiteout Conjoined Bubbles', 'vtype': 'bool_invert', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'image_upscale_mode': {'group': 'cleaning', 'label': '⬆️ Image Upscale Mode', 'vtype': 'val', 'argtype': None, 'default': 'off', 'choices': ['off', 'initial', 'final'], 'hint': None},
-    'image_upscale_factor': {'group': 'cleaning', 'label': '✖️ Image Upscale Factor', 'vtype': 'val', 'argtype': 'float', 'default': 2.0, 'choices': None, 'hint': '1.0-8.0'},
-    'jpeg_quality': {'group': 'cleaning', 'label': '🖼 JPEG Quality', 'vtype': 'val', 'argtype': 'int', 'default': 95, 'choices': None, 'hint': '1-100'},
-    'png_compression': {'group': 'cleaning', 'label': '🗜 PNG Compression', 'vtype': 'val', 'argtype': 'int', 'default': 2, 'choices': None, 'hint': '0-6'},
-    'auto_scale': {'group': 'cleaning', 'label': '📏 Auto Scale', 'vtype': 'bool_invert', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'bubble_min_side_pixels': {'group': 'cleaning', 'label': '🫧 Bubble Min Side (px)', 'vtype': 'val', 'argtype': 'int', 'default': 128, 'choices': None, 'hint': 'positive integer'},
-    'context_image_max_side_pixels': {'group': 'cleaning', 'label': '📄 Context Image Max Side (px)', 'vtype': 'val', 'argtype': 'int', 'default': 1024, 'choices': None, 'hint': 'positive integer'},
-    'parallel_requests': {'group': 'batch', 'label': '⚙️ Parallel Requests', 'vtype': 'val', 'argtype': 'int', 'default': 1, 'choices': None, 'hint': '1-20'},
-    'batch_parallel_within_pages': {'group': 'batch', 'label': '⚙️ Parallel Within Pages', 'vtype': 'bool_true', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'batch_previous_context_images': {'group': 'batch', 'label': '🖼 Previous Context Images', 'vtype': 'val', 'argtype': 'int', 'default': 0, 'choices': None, 'hint': '0-10'},
-    'batch_previous_context_texts': {'group': 'batch', 'label': '📝 Previous Context Texts', 'vtype': 'val', 'argtype': 'int', 'default': 3, 'choices': None, 'hint': '0-50'},
-    'retry_failed_once': {'group': 'batch', 'label': '🔁 Retry Failed Once', 'vtype': 'bool_true', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'overlap_llm_with_inpaint': {'group': 'batch', 'label': '⏱ Overlap LLM With Inpaint', 'vtype': 'bool_true', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'verbose': {'group': 'batch', 'label': '🔊 Verbose Logging', 'vtype': 'bool_true', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'cpu': {'group': 'batch', 'label': '🖥 Force CPU', 'vtype': 'bool_true', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'cleaning_only': {'group': 'batch', 'label': '🧹 Cleaning Only', 'vtype': 'bool_true', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'upscaling_only': {'group': 'batch', 'label': '⬆️ Upscaling Only', 'vtype': 'bool_true', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'test_mode': {'group': 'batch', 'label': '🧪 Test Mode', 'vtype': 'bool_true', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'osb_seed': {'group': 'osb', 'label': '🌱 OSB Seed', 'vtype': 'val', 'argtype': 'int', 'default': 1, 'choices': None, 'hint': 'integer'},
-    'osb_max_font_size': {'group': 'osb', 'label': '🔠 OSB Max Font Size (px)', 'vtype': 'val', 'argtype': 'int', 'default': 64, 'choices': None, 'hint': 'positive integer'},
-    'osb_min_font_size': {'group': 'osb', 'label': '🔡 OSB Min Font Size (px)', 'vtype': 'val', 'argtype': 'int', 'default': 10, 'choices': None, 'hint': 'positive integer'},
-    'osb_use_ligatures': {'group': 'osb', 'label': '🔗 OSB Ligatures', 'vtype': 'bool_true', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'osb_render_expansion_narrow': {'group': 'osb', 'label': '↔️ OSB Render Expansion (Narrow)', 'vtype': 'val', 'argtype': 'float', 'default': 1.0, 'choices': None, 'hint': 'decimal'},
-    'osb_render_expansion_tiny': {'group': 'osb', 'label': '🔬 OSB Render Expansion (Tiny)', 'vtype': 'val', 'argtype': 'float', 'default': 1.0, 'choices': None, 'hint': 'decimal'},
-    'osb_render_expansion_aspect_threshold': {'group': 'osb', 'label': '📐 OSB Aspect Threshold', 'vtype': 'val', 'argtype': 'float', 'default': 0.4, 'choices': None, 'hint': 'decimal'},
-    'osb_render_expansion_area_threshold': {'group': 'osb', 'label': '📐 OSB Area Threshold', 'vtype': 'val', 'argtype': 'float', 'default': 0.005, 'choices': None, 'hint': 'decimal'},
-    'osb_text_box_proximity_ratio': {'group': 'osb', 'label': '📏 OSB Text Box Proximity Ratio', 'vtype': 'val', 'argtype': 'float', 'default': 0.02, 'choices': None, 'hint': 'decimal'},
-    'osb_min_area_ignore_ratio': {'group': 'osb', 'label': '📐 OSB Min Area Ignore Ratio', 'vtype': 'val', 'argtype': 'float', 'default': 0.0, 'choices': None, 'hint': 'decimal'},
-    'osb_min_side_pixels': {'group': 'osb', 'label': '🫧 OSB Min Side (px)', 'vtype': 'val', 'argtype': 'int', 'default': 128, 'choices': None, 'hint': 'positive integer'},
-    'reasoning_effort': {'group': 'generation', 'label': '🧠 Reasoning Effort', 'vtype': 'val', 'argtype': 'str', 'default': 'default', 'choices': ['max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none'], 'hint': None},
-    'effort': {'group': 'generation', 'label': '⚡ Effort', 'vtype': 'val', 'argtype': 'str', 'default': 'medium', 'choices': ['max', 'xhigh', 'high', 'medium', 'low'], 'hint': None},
-    'service_tier': {'group': 'generation', 'label': '🚦 Service Tier', 'vtype': 'val', 'argtype': 'str', 'default': 'standard', 'choices': ['standard', 'flex', 'priority'], 'hint': None},
-    'opencode_tier': {'group': 'generation', 'label': '🧭 OpenCode Tier', 'vtype': 'val', 'argtype': 'str', 'default': 'zen', 'choices': ['zen', 'go', 'OpenCode Zen', 'OpenCode Go'], 'hint': None},
-    'ocr_correction': {'group': 'generation', 'label': '🔧 OCR Correction', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'ero_doujinshi_mode': {'group': 'generation', 'label': '🔞 Ero/Doujinshi Mode', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'force_cache_translations': {'group': 'generation', 'label': '🗃 Force Cache Translations', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'batch_terminology_memory': {'group': 'generation', 'label': '🧠 Batch Terminology Memory', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'batch_glossary_file': {'group': 'generation', 'label': '📖 Batch Glossary File (path)', 'vtype': 'val', 'argtype': 'str', 'default': None, 'choices': None, 'hint': 'text path on the server'},
-    'resize_method': {'group': 'cleaning', 'label': '↔️ Resize Method', 'vtype': 'val', 'argtype': 'str', 'default': 'model_lite', 'choices': ['model', 'model_lite', 'lanczos', 'none'], 'hint': None},
-    'image_upscale_model': {'group': 'cleaning', 'label': '⬆️ Image Upscale Model', 'vtype': 'val', 'argtype': 'str', 'default': 'model_lite', 'choices': ['model', 'model_lite'], 'hint': None},
-    'text_segmentation': {'group': 'cleaning', 'label': '✂️ Text Segmentation', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'use_panel_sorting': {'group': 'cleaning', 'label': '🧩 Panel Sorting', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'scale_threshold_to_background': {'group': 'cleaning', 'label': '🎚 Scale Threshold To Background', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'split_long_strips': {'group': 'cleaning', 'label': '📏 Split Long Strips', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'core_output_format': {'group': 'cleaning', 'label': '🖼 Engine Image Format', 'vtype': 'val', 'argtype': 'str', 'default': 'png', 'choices': ['auto', 'png', 'jpeg'], 'hint': None},
-    'auto_font_size': {'group': 'rendering', 'label': '🔠 Auto Font Size', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'auto_font_size_scale': {'group': 'rendering', 'label': '📈 Auto Font Size Scale', 'vtype': 'val', 'argtype': 'float', 'default': 1.1, 'choices': None, 'hint': 'decimal, e.g. 1.1'},
-    'vertical_line_spacing_mult': {'group': 'rendering', 'label': '↕️ Vertical Line Spacing', 'vtype': 'val', 'argtype': 'float', 'default': 1.0, 'choices': None, 'hint': 'decimal'},
-    'vertical_font_size_mult': {'group': 'rendering', 'label': '↕️ Vertical Font Size Mult', 'vtype': 'val', 'argtype': 'float', 'default': 1.0, 'choices': None, 'hint': 'decimal'},
-    'hf_cache': {'group': 'batch', 'label': '🤗 HF Cache', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'osb_inpainting_method': {'group': 'osb', 'label': '🎨 OSB Inpainting Method', 'vtype': 'val', 'argtype': 'str', 'default': 'opencv', 'choices': ['fibo2_edit_turbo', 'flux3_klein', 'qwen_image_2_1_turbo', 'flux_klein_9b', 'flux_klein_4b', 'flux_kontext', 'opencv', 'none'], 'hint': None},
-    'osb_inpainting_backend': {'group': 'osb', 'label': '⚙️ OSB Inpainting Backend', 'vtype': 'val', 'argtype': 'str', 'default': 'default', 'choices': ['default', 'sdnq', 'sdcpp'], 'hint': None},
-    'osb_inpainting_steps': {'group': 'osb', 'label': '🔁 OSB Inpainting Steps (0 = model default)', 'vtype': 'val', 'argtype': 'int', 'default': 0, 'choices': None, 'hint': '0-30'},
-    'osb_sdnq_quant': {'group': 'osb', 'label': '🔢 OSB SDNQ Quant', 'vtype': 'val', 'argtype': 'str', 'default': 'default', 'choices': ['default', '8bit', '4bit'], 'hint': None},
-    'osb_sdnq_low_vram': {'group': 'osb', 'label': '💾 OSB SDNQ Low VRAM', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'osb_sdcpp_cache_mode': {'group': 'osb', 'label': '💾 OSB SDCPP Cache Mode', 'vtype': 'val', 'argtype': 'str', 'default': 'step-skip', 'choices': ['spectrum', 'step-skip', 'none'], 'hint': None},
-    'osb_sdcpp_diffusion_quant': {'group': 'osb', 'label': '🔢 OSB SDCPP Diffusion Quant', 'vtype': 'val', 'argtype': 'str', 'default': 'default', 'choices': None, 'hint': 'e.g. Q4_K_M, Q8_0, INT8-ConvRot'},
-    'osb_sdcpp_text_encoder_quant': {'group': 'osb', 'label': '🔢 OSB SDCPP Text Encoder Quant', 'vtype': 'val', 'argtype': 'str', 'default': 'default', 'choices': None, 'hint': 'e.g. Q4_K_XL, Q8_0'},
-    'osb_upscale_small_crops': {'group': 'osb', 'label': '⬆️ OSB Upscale Small Crops', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'osb_group_inpainting_regions': {'group': 'osb', 'label': '🧩 OSB Group Inpainting Regions', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'osb_preserve_art': {'group': 'osb', 'label': '🖌 OSB Preserve Art', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'osb_luminance_correction': {'group': 'osb', 'label': '💡 OSB Luminance Correction', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'osb_kontext_residual_threshold': {'group': 'osb', 'label': '🎚 OSB Kontext Residual Threshold', 'vtype': 'val', 'argtype': 'float', 'default': 0.15, 'choices': None, 'hint': 'decimal'},
-    'osb_outline_ratio': {'group': 'osb', 'label': '⭕ OSB Outline Ratio', 'vtype': 'val', 'argtype': 'float', 'default': 0.15, 'choices': None, 'hint': 'decimal'},
-    'osb_line_spacing_mult': {'group': 'osb', 'label': '📏 OSB Line Spacing', 'vtype': 'val', 'argtype': 'float', 'default': 1.0, 'choices': None, 'hint': 'decimal'},
-    'osb_padding_pixels': {'group': 'osb', 'label': '📦 OSB Padding (px)', 'vtype': 'val', 'argtype': 'float', 'default': 4.0, 'choices': None, 'hint': 'decimal'},
-    'osb_auto_vertical_text': {'group': 'osb', 'label': '↕️ OSB Auto Vertical Text', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'osb_vertical_line_spacing_mult': {'group': 'osb', 'label': '↕️ OSB Vertical Line Spacing', 'vtype': 'val', 'argtype': 'float', 'default': 1.0, 'choices': None, 'hint': 'decimal'},
-    'osb_vertical_font_size_mult': {'group': 'osb', 'label': '↕️ OSB Vertical Font Size', 'vtype': 'val', 'argtype': 'float', 'default': 1.0, 'choices': None, 'hint': 'decimal'},
-    'osb_bbox_expansion_width': {'group': 'osb', 'label': '📦 OSB Bbox Expansion (Width)', 'vtype': 'val', 'argtype': 'float', 'default': 0.1, 'choices': None, 'hint': 'decimal'},
-    'osb_bbox_expansion_height': {'group': 'osb', 'label': '📦 OSB Bbox Expansion (Height)', 'vtype': 'val', 'argtype': 'float', 'default': 0.1, 'choices': None, 'hint': 'decimal'},
-    'osb_confidence': {'group': 'osb', 'label': '🎯 OSB Confidence', 'vtype': 'val', 'argtype': 'float', 'default': 0.35, 'choices': None, 'hint': '0.0-1.0'},
-    'osb_caption_boxes_only': {'group': 'osb', 'label': '🏷 OSB Caption Boxes Only', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'osb_recover_missed_text': {'group': 'osb', 'label': '🩹 OSB Recover Missed Text', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'osb_filter_false_positives': {'group': 'osb', 'label': '🧹 OSB Filter False Positives', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-    'osb_follow_tilt': {'group': 'osb', 'label': '📐 OSB Follow Tilt', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
-
-    # ---- Comic-Translate engine (CPU) - these are NOT main.py flags, they feed ct_cli.py ----
+    'ct_inpainter': {'group': 'ct', 'label': '🧹 Cleaner (Inpainter)', 'vtype': 'val', 'argtype': 'str', 'default': 'LaMa', 'choices': ['LaMa', 'AOT', 'MI-GAN'], 'hint': None},
     'ct_osb_blur': {'group': 'ct', 'label': '🌫 OSB Transparent Blur', 'vtype': 'val', 'argtype': 'str', 'default': 'off', 'choices': ['off', 'light', 'medium', 'strong'], 'hint': None},
-    'ct_inpainter': {'group': 'ct', 'label': '🧹 Cleaner (Inpainter)', 'vtype': 'val', 'argtype': 'str', 'default': 'OpenCV', 'choices': ['OpenCV', 'AOT', 'MI-GAN'], 'hint': None},
     'ct_hd_strategy': {'group': 'ct', 'label': '🖼 HD Strategy', 'vtype': 'val', 'argtype': 'str', 'default': 'Resize', 'choices': ['Resize', 'Crop', 'Original'], 'hint': None},
     'ct_resize_limit': {'group': 'ct', 'label': '📐 Resize Limit (px)', 'vtype': 'val', 'argtype': 'int', 'default': 1024, 'choices': None, 'hint': '512-4096 (lower = faster on CPU)'},
     'ct_split_strips': {'group': 'ct', 'label': '✂️ Split Tall Strips', 'vtype': 'bool_toggle', 'argtype': None, 'default': None, 'choices': None, 'hint': None},
@@ -699,22 +362,28 @@ FIELD_REGISTRY = {
 }
 
 FIELD_GROUPS = {
-    'rendering': ['auto_font_size', 'auto_font_size_scale', 'vertical_line_spacing_mult', 'vertical_font_size_mult'],
-    'generation': ['temperature', 'top_p', 'top_k', 'max_tokens', 'use_custom_sampling', 'reasoning_effort', 'effort', 'verbosity', 'service_tier', 'opencode_tier', 'reading_direction', 'enable_web_search', 'enable_code_execution', 'media_resolution', 'media_resolution_bubbles', 'media_resolution_context', 'image_detail', 'send_full_page_context', 'ocr_correction', 'ero_doujinshi_mode', 'force_cache_translations', 'batch_terminology_memory', 'batch_glossary_file'],
-    'cleaning': ['inpaint_colored_bubbles', 'use_otsu_threshold', 'thresholding_value', 'roi_shrink_px', 'whiteout_conjoined_bubbles', 'text_segmentation', 'use_panel_sorting', 'scale_threshold_to_background', 'resize_method', 'image_upscale_mode', 'image_upscale_factor', 'image_upscale_model', 'split_long_strips', 'core_output_format', 'jpeg_quality', 'png_compression', 'auto_scale', 'bubble_min_side_pixels', 'context_image_max_side_pixels'],
-    'batch': ['parallel_requests', 'batch_parallel_within_pages', 'batch_previous_context_images', 'batch_previous_context_texts', 'retry_failed_once', 'overlap_llm_with_inpaint', 'hf_cache', 'verbose', 'cpu', 'cleaning_only', 'upscaling_only', 'test_mode'],
     'ct': ['ct_inpainter', 'ct_osb_blur', 'ct_hd_strategy', 'ct_resize_limit', 'ct_split_strips', 'ct_chunk_ratio', 'ct_send_image', 'ct_context_pages', 'ct_temperature', 'ct_retries', 'ct_max_font_size', 'ct_min_font_size', 'ct_line_spacing', 'ct_upper_case', 'ct_font_color', 'ct_outline_width', 'ct_use_bubble_area'],
-    'osb': ['osb_inpainting_method', 'osb_inpainting_backend', 'osb_inpainting_steps', 'osb_sdnq_quant', 'osb_sdnq_low_vram', 'osb_sdcpp_cache_mode', 'osb_sdcpp_diffusion_quant', 'osb_sdcpp_text_encoder_quant', 'osb_upscale_small_crops', 'osb_group_inpainting_regions', 'osb_preserve_art', 'osb_luminance_correction', 'osb_kontext_residual_threshold', 'osb_seed', 'osb_max_font_size', 'osb_min_font_size', 'osb_use_ligatures', 'osb_outline_ratio', 'osb_line_spacing_mult', 'osb_padding_pixels', 'osb_auto_vertical_text', 'osb_vertical_line_spacing_mult', 'osb_vertical_font_size_mult', 'osb_bbox_expansion_width', 'osb_bbox_expansion_height', 'osb_render_expansion_narrow', 'osb_render_expansion_tiny', 'osb_render_expansion_aspect_threshold', 'osb_render_expansion_area_threshold', 'osb_text_box_proximity_ratio', 'osb_confidence', 'osb_caption_boxes_only', 'osb_recover_missed_text', 'osb_filter_false_positives', 'osb_follow_tilt', 'osb_min_area_ignore_ratio', 'osb_min_side_pixels'],
 }
 
 FIELD_GROUP_TITLES = {
-    "generation": "🧠 Generation Settings",
-    "cleaning": "🧹 Cleaning & Upscaling",
-    "rendering": "🔤 Rendering (Auto Font Size / Vertical)",
-    "batch": "⚙️ Batch & Performance",
-    "osb": "🫧 OSB (Outside-Bubble Text) Tuning",
     "ct": "🅲 Comic-Translate (CPU) Settings",
 }
+
+# ================= Value Validation =================
+# Any choice-restricted cfg value that isn't a legal choice (e.g. from a hand-edited or stale
+# imported JSON file) gets reset to None (= default) instead of reaching ct_cli.py.
+VALID_CHOICES = {k: set(m["choices"]) for k, m in FIELD_REGISTRY.items() if m["choices"]}
+
+def sanitize_cfg_values(cfg):
+    """Reset any cfg field to None (default) if it holds an illegal choice.
+    Returns [(field, bad_value), ...] that were cleared."""
+    cleared = []
+    for field, allowed in VALID_CHOICES.items():
+        val = cfg.get(field)
+        if val is not None and val not in allowed:
+            cleared.append((field, val))
+            cfg[field] = None
+    return cleared
 
 # ================= Generic Extended-Settings UI (data-driven from FIELD_REGISTRY) =================
 def _fmt_field_value(key):
@@ -781,79 +450,20 @@ async def open_field_editor(query, cfg, group, key):
         return True
     return False  # numeric/text field -> caller sets awaiting_reply and prompts
 
-def _detect_val_label(cfg, field, default_display):
-    v = cfg.get(field)
-    return f"Original/Default ({default_display})" if v is None else str(v)
-
-def kb_detection_menu(cfg):
-    conf = _detect_val_label(cfg, "confidence", "0.35")
-    conj_conf = _detect_val_label(cfg, "conjoined_confidence", "0.65")
-    panel_conf = _detect_val_label(cfg, "panel_confidence", "0.45")
-    seg = _detect_val_label(cfg, "seg_model", "rfdetr")
-    ocr_raw = cfg.get("ocr_method")
-    ocr = "Original/Default (LLM)" if ocr_raw is None else OCR_METHOD_LABELS.get(ocr_raw, ocr_raw)
-    conj_det = cfg.get("conjoined_detection")
-    conj_det_label = "Original/Default (On)" if conj_det is None else ("✅ On" if conj_det else "❌ Off")
-
-    trans_mode = _detect_val_label(cfg, "translation_mode", "one-step")
-
-    rows = [
-        [InlineKeyboardButton(f"🎯 Bubble Confidence: {conf}", callback_data="detect_field_confidence")],
-        [InlineKeyboardButton(f"🔗 Conjoined Confidence: {conj_conf}", callback_data="detect_field_conjoined_confidence")],
-        [InlineKeyboardButton(f"🖼 Panel Confidence: {panel_conf}", callback_data="detect_field_panel_confidence")],
-        [InlineKeyboardButton(f"🧩 Conjoined Bubble Detection: {conj_det_label}", callback_data="detect_bool_conjoined_detection")],
-        [InlineKeyboardButton(f"🧠 Segmentation Model: {seg}", callback_data="detect_seg_open")],
-        [InlineKeyboardButton(f"👁 OCR Method: {ocr}", callback_data="detect_ocr_open")],
-        [InlineKeyboardButton(f"🔀 Translation Mode: {trans_mode}", callback_data="detect_transmode_open")],
-        [InlineKeyboardButton("♻️ Reset All to Original/Default", callback_data="detect_reset_all")],
-        [InlineKeyboardButton("🔙 Main Menu", callback_data="main_menu")],
-    ]
-    return InlineKeyboardMarkup(rows)
-
-def kb_translation_mode_select(cfg):
-    current = cfg.get("translation_mode")
-    rows = []
-    for opt in TRANSLATION_MODE_OPTIONS:
-        mark = "✅ " if current == opt else ""
-        label = f"{opt} (combines OCR/Translate)" if opt == "one-step" else f"{opt} (separates OCR/Translate — better for weaker LLMs)"
-        rows.append([InlineKeyboardButton(f"{mark}{label}", callback_data=f"transmodeset_{opt}")])
-    rows.append([InlineKeyboardButton(f"{'✅ ' if current is None else ''}Original/Default (one-step)", callback_data="transmodeset_default")])
-    rows.append([InlineKeyboardButton("🔙 Back", callback_data="menu_detection")])
-    return InlineKeyboardMarkup(rows)
-
-def kb_detect_bool_select(cfg, field):
-    val = cfg.get(field)
-    def mark(v): return "✅ " if val == v else ""
-    rows = [
-        [InlineKeyboardButton(f"{mark(True)}On", callback_data=f"detectboolset_{field}_on")],
-        [InlineKeyboardButton(f"{mark(False)}Off", callback_data=f"detectboolset_{field}_off")],
-        [InlineKeyboardButton(f"{'✅ ' if val is None else ''}Original/Default", callback_data=f"detectboolset_{field}_default")],
-        [InlineKeyboardButton("🔙 Back", callback_data="menu_detection")],
-    ]
-    return InlineKeyboardMarkup(rows)
-
-def kb_seg_model_select(cfg):
-    current = cfg.get("seg_model")
-    rows = []
-    for opt in SEG_MODEL_OPTIONS:
-        mark = "✅ " if current == opt else ""
-        rows.append([InlineKeyboardButton(f"{mark}{opt}", callback_data=f"segset_{opt}")])
-    rows.append([InlineKeyboardButton(f"{'✅ ' if current is None else ''}Original/Default (rfdetr)", callback_data="segset_default")])
-    rows.append([InlineKeyboardButton("🔙 Back", callback_data="menu_detection")])
-    return InlineKeyboardMarkup(rows)
-
-def kb_ocr_method_select(cfg):
-    current = cfg.get("ocr_method")
-    rows = []
-    for opt in OCR_METHOD_OPTIONS:
-        mark = "✅ " if current == opt else ""
-        label = OCR_METHOD_LABELS.get(opt, opt)
-        rows.append([InlineKeyboardButton(f"{mark}{label}", callback_data=f"ocrmethodset_{opt}")])
-    rows.append([InlineKeyboardButton(f"{'✅ ' if current is None else ''}Original/Default (LLM)", callback_data="ocrmethodset_default")])
-    rows.append([InlineKeyboardButton("🔙 Back", callback_data="menu_detection")])
-    return InlineKeyboardMarkup(rows)
+def api_menu_text(cfg):
+    if is_manual(cfg):
+        return ("⚙️ **Provider & API Configuration**\n\n"
+                "✍️ **Manual (JSON) mode** - no API, URL, key or model needed.\n"
+                "The bot OCRs your pages and sends you a JSON file. Translate it in any chat model, "
+                "send the translated JSON back, and the bot cleans + renders the pages.")
+    return "⚙️ **Provider & API Configuration**"
 
 def kb_api_menu(cfg):
+    if is_manual(cfg):
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"Provider: {cfg['provider']}", callback_data="api_provider_open")],
+            [InlineKeyboardButton("🔙 Main Menu", callback_data="main_menu")],
+        ])
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(f"Provider: {cfg['provider']}", callback_data="api_provider_open")],
         [InlineKeyboardButton(f"Base URL: {cfg['api_url'] or 'not set'}", callback_data="api_field_api_url")],
@@ -897,8 +507,6 @@ def kb_output_menu(cfg):
     for label, code in OUTPUT_FORMATS:
         mark = "✅ " if cfg["output_format"] == code else ""
         rows.append([InlineKeyboardButton(f"{mark}{label}", callback_data=f"outset_{code}")])
-    osb_mark = "✅ " if cfg.get("osb_enabled", True) else "❌ "
-    rows.append([InlineKeyboardButton(f"{osb_mark}OSB (Outside-Bubble Text)", callback_data="osb_toggle")])
     rows.append([InlineKeyboardButton("🔙 Main Menu", callback_data="main_menu")])
     return InlineKeyboardMarkup(rows)
 
@@ -929,7 +537,7 @@ async def start_cmd(client, message: Message):
         "⚡ **Yomi Subs Core Engine Online** ⚡\n\n"
         "Welcome back, Senpai!\n"
         "👉 Send `/translate` to begin a new job.\n"
-        "⚙️ Send `/settings` to configure engine, language, font, API, and prompts."
+        "⚙️ Send `/settings` to configure language, font, Comic-Translate, API, and prompts."
     )
 
 @app.on_message(filters.command("settings") & auth_filter)
@@ -942,6 +550,11 @@ async def translate_cmd(client, message: Message):
     user_id = message.from_user.id
     if user_id in active_jobs:
         await message.reply_text("⚠️ A job is already running. Cancel or complete it first.")
+        return
+    if user_id in manual_jobs:
+        await message.reply_text(
+            "⚠️ A **manual job** is still waiting for your translated JSON file(s).\n"
+            "Send the translated `.json` here to finish it, or `/cancel` to throw it away.")
         return
     pending_files[user_id] = {"mode": None, "files": [], "collecting": False}
     await message.reply_text(
@@ -976,7 +589,10 @@ async def cancel_cmd(client, message: Message):
     else:
         pending_files.pop(user_id, None)
         awaiting_reply.pop(user_id, None)
-        await message.reply_text("✅ Session cleared.")
+        mj = manual_jobs.pop(user_id, None)
+        if mj:
+            shutil.rmtree(mj["job_root"], ignore_errors=True)
+        await message.reply_text("✅ Session cleared." + (" Manual job discarded." if mj else ""))
 
 # ================= Safe Background Task Runner =================
 def run_job(coro, status_msg, user_id):
@@ -1004,31 +620,6 @@ async def handle_callbacks(client, query: CallbackQuery):
 
     if data == "main_menu":
         await safe_edit(query.message, "🛠 **Settings**\nChoose a category to configure:", reply_markup=kb_main_menu(cfg))
-        return
-
-    if data == "menu_engine":
-        await safe_edit(
-            query.message,
-            "🔧 **Translation Engine**\n"
-            f"Current: `{'Comic-Translate (CPU)' if cfg.get('engine') == 'comic' else 'MangaTranslator'}`\n\n"
-            "🅼 **MangaTranslator**: the original engine (all existing settings).\n"
-            "🅲 **Comic-Translate**: ogkalu2/comic-translate - runs on CPU with ONNX models "
-            "(detector + OCR + OpenCV/AOT/MI-GAN cleaner) and your LLM does the translation. "
-            "First job downloads ~1 GB of models, so the first run is slow.\n\n"
-            "Language, font, provider/API, prompts and output format are shared by both engines.",
-            reply_markup=kb_engine_menu(cfg)
-        )
-        return
-
-    if data.startswith("engset_"):
-        cfg["engine"] = "comic" if data.endswith("comic") else "manga"
-        await save_user_config(user_id)
-        await safe_answer(query, "Engine updated")
-        await safe_edit(
-            query.message,
-            f"🔧 **Translation Engine** set to `{'Comic-Translate (CPU)' if cfg['engine'] == 'comic' else 'MangaTranslator'}`.",
-            reply_markup=kb_engine_menu(cfg)
-        )
         return
 
     if data == "menu_content_type":
@@ -1141,109 +732,8 @@ async def handle_callbacks(client, query: CallbackQuery):
         await safe_edit(query.message, body, reply_markup=kb_font_menu(cfg))
         return
 
-    if data == "menu_appearance":
-        await safe_edit(
-            query.message,
-            "🎨 **Appearance Settings**\n"
-            "Controls how translated text is rendered inside speech bubbles.\n"
-            "_\"Original/Default\" = untouched, exactly like before this menu existed._",
-            reply_markup=kb_appearance_menu(cfg)
-        )
-        return
-
-    if data == "menu_appear_font":
-        await safe_edit(
-            query.message,
-            "🔡 **Font & Sizing**",
-            reply_markup=kb_appear_font_menu(cfg)
-        )
-        return
-
-    if data == "menu_appear_layout":
-        await safe_edit(
-            query.message,
-            "📐 **Layout & Quality**",
-            reply_markup=kb_appear_layout_menu(cfg)
-        )
-        return
-
-    if data.startswith("appear_field_"):
-        field = data.split("appear_field_", 1)[1]
-        pretty = {
-            "min_font_size": "Min Font Size (px)",
-            "max_font_size": "Max Font Size (px)",
-            "line_spacing_mult": "Line Spacing Multiplier",
-            "padding_pixels": "Bubble Padding (px)",
-            "supersampling_factor": "Supersampling Factor (1-4)",
-            "badness_exponent": "Line Badness Exponent (2-4)",
-            "hyphen_penalty": "Hyphen Penalty (100-2000)",
-            "hyphenation_min_word_length": "Hyphenation Min Word Length (4-10)",
-            "match_original_style_tolerance": "Copy-Style Size Tolerance (0.0-1.0)",
-        }.get(field, field)
-        int_fields = {"min_font_size", "max_font_size", "supersampling_factor", "hyphenation_min_word_length"}
-        hint = "a whole number, e.g. `14`" if field in int_fields else "a decimal, e.g. `1.2`"
-        awaiting_reply[user_id] = {"type": "appear_field", "extra": {"field": field}}
-        await safe_edit(
-            query.message,
-            f"✍️ **Reply to this message with the new {pretty}** ({hint}).\n"
-            f"Reply with `default` to reset to Original/Default."
-        )
-        return
-
-    if data == "appear_hinting_open":
-        await safe_edit(query.message, "🔎 **Font Hinting Mode:**", reply_markup=kb_font_hinting_select(cfg))
-        return
-
-    if data.startswith("hintingset_"):
-        choice = data.split("_", 1)[1]
-        cfg["font_hinting"] = None if choice == "default" else choice
-        await save_user_config(user_id)
-        await safe_answer(query, "Font Hinting updated")
-        await safe_edit(query.message, "🔎 **Font Hinting Mode:**", reply_markup=kb_font_hinting_select(cfg))
-        return
-
-    if data.startswith("appear_bool_"):
-        field = data.split("appear_bool_", 1)[1]
-        label, _ = APPEAR_BOOL_LABELS.get(field, (field, "menu_appearance"))
-        hint = APPEAR_BOOL_HINTS.get(field)
-        body = f"⚙️ **{label}:**" + (f"\n\n{hint}" if hint else "")
-        await safe_edit(query.message, body, reply_markup=kb_appear_bool_select(cfg, field))
-        return
-
-    if data.startswith("appearboolset_"):
-        rest = data[len("appearboolset_"):]
-        field, choice = rest.rsplit("_", 1)
-        cfg[field] = None if choice == "default" else (choice == "on")
-        await save_user_config(user_id)
-        await safe_answer(query, "Updated")
-        label, _ = APPEAR_BOOL_LABELS.get(field, (field, "menu_appearance"))
-        hint = APPEAR_BOOL_HINTS.get(field)
-        body = f"⚙️ **{label}:**" + (f"\n\n{hint}" if hint else "")
-        await safe_edit(query.message, body, reply_markup=kb_appear_bool_select(cfg, field))
-        return
-
-    if data == "appear_reset_all":
-        for field in (
-            "min_font_size", "max_font_size", "auto_vertical_text", "line_spacing_mult",
-            "use_ligatures", "hyphenate_before_scaling",
-            "hyphenation_min_word_length", "badness_exponent",
-            "padding_pixels", "supersampling_factor", "detach_trailing_punctuation",
-        ):
-            cfg[field] = None
-        await save_user_config(user_id)
-        await safe_answer(query, "Appearance reset to Original/Default")
-        await safe_edit(
-            query.message,
-            "🎨 **Appearance Settings**\nAll settings reset to Original/Default.",
-            reply_markup=kb_appearance_menu(cfg)
-        )
-        return
-
     if data == "menu_api":
-        await safe_edit(query.message, 
-            "⚙️ **Provider & API Configuration**",
-            reply_markup=kb_api_menu(cfg)
-        )
+        await safe_edit(query.message, api_menu_text(cfg), reply_markup=kb_api_menu(cfg))
         return
 
     if data == "api_provider_open":
@@ -1255,7 +745,7 @@ async def handle_callbacks(client, query: CallbackQuery):
         cfg["provider"] = provider
         await save_user_config(user_id)
         await safe_answer(query, f"Provider set to {provider}")
-        await safe_edit(query.message, "⚙️ **Provider & API Configuration**", reply_markup=kb_api_menu(cfg))
+        await safe_edit(query.message, api_menu_text(cfg), reply_markup=kb_api_menu(cfg))
         return
 
     if data.startswith("api_field_"):
@@ -1343,121 +833,6 @@ async def handle_callbacks(client, query: CallbackQuery):
         await safe_edit(query.message, f"📦 **Output Format**\nCurrent: `{cfg['output_format']}`", reply_markup=kb_output_menu(cfg))
         return
 
-    if data == "osb_toggle":
-        cfg["osb_enabled"] = not cfg.get("osb_enabled", True)
-        await save_user_config(user_id)
-        state = "ON" if cfg["osb_enabled"] else "OFF"
-        await safe_answer(query, f"OSB text detection turned {state}")
-        await safe_edit(query.message, f"📦 **Output Format**\nCurrent: `{cfg['output_format']}`", reply_markup=kb_output_menu(cfg))
-        return
-
-    if data == "menu_detection":
-        await safe_edit(
-            query.message,
-            "🎯 **Detection Settings (YOLO/OCR)**\n"
-            "Controls how speech bubbles and panels get detected before "
-            "translation, and which OCR path reads the text.\n\n"
-            "• **Bubble Confidence**: threshold for the main bubble detector.\n"
-            "• **Conjoined Confidence**: threshold for detecting bubbles fused "
-            "together (secondary YOLO pass).\n"
-            "• **Panel Confidence**: threshold for panel-boundary detection.\n"
-            "• **Conjoined Bubble Detection**: on/off for that secondary pass.\n"
-            "• **Segmentation Model**: yolo / sam2 / sam3.\n"
-            "• **Bubble Detector Model**: which primary detector weights to use.\n"
-            "• **OSB Model Variant**: manga vs webtoon detector for outside-"
-            "speech-bubble text; auto-follows Content Type unless overridden.\n"
-            "• **Duplicate Box IoU Threshold**: two detected bubbles closer "
-            "than this overlap (IoU) are treated as duplicates and the "
-            "weaker one is dropped. Raise it (e.g. 0.85) if adjacent-but-"
-            "distinct bubbles/captions are being silently discarded.\n"
-            "• **OCR Method**: vision LLM vs local manga-ocr/paddleocr-vl/"
-            "paddleocr-classic/paddleocr-classic-v5 (local options need "
-            "`two-step` translation mode). PaddleOCR (Classic, v4 or v5) "
-            "supports Japanese, Korean, Chinese, and English; v5 is "
-            "newer and more accurate.\n\n"
-            "_\"Original/Default\" = untouched, exactly like before this menu existed._",
-            reply_markup=kb_detection_menu(cfg)
-        )
-        return
-
-    if data.startswith("detect_field_"):
-        field = data.split("detect_field_", 1)[1]
-        pretty = {
-            "confidence": "Bubble Confidence (0.0-1.0)",
-            "conjoined_confidence": "Conjoined Confidence (0.0-1.0)",
-            "panel_confidence": "Panel Confidence (0.0-1.0)",
-        }.get(field, field)
-        awaiting_reply[user_id] = {"type": "detect_field", "extra": {"field": field}}
-        await safe_edit(
-            query.message,
-            f"✍️ **Reply to this message with the new {pretty}** (a decimal, e.g. `0.6`).\n"
-            f"Reply with `default` to reset to Original/Default."
-        )
-        return
-
-    if data == "detect_bool_conjoined_detection":
-        await safe_edit(query.message, "🧩 **Conjoined Bubble Detection:**", reply_markup=kb_detect_bool_select(cfg, "conjoined_detection"))
-        return
-
-    if data.startswith("detectboolset_"):
-        rest = data[len("detectboolset_"):]
-        field, choice = rest.rsplit("_", 1)
-        cfg[field] = None if choice == "default" else (choice == "on")
-        await save_user_config(user_id)
-        await safe_answer(query, "Updated")
-        await safe_edit(query.message, "🧩 **Conjoined Bubble Detection:**", reply_markup=kb_detect_bool_select(cfg, field))
-        return
-
-    if data == "detect_seg_open":
-        await safe_edit(query.message, "🧠 **Segmentation Model:**", reply_markup=kb_seg_model_select(cfg))
-        return
-
-    if data.startswith("segset_"):
-        choice = data.split("_", 1)[1]
-        cfg["seg_model"] = None if choice == "default" else choice
-        await save_user_config(user_id)
-        await safe_answer(query, "Segmentation model updated")
-        await safe_edit(query.message, "🧠 **Segmentation Model:**", reply_markup=kb_seg_model_select(cfg))
-        return
-
-    if data == "detect_ocr_open":
-        await safe_edit(query.message, "👁 **OCR Method:**", reply_markup=kb_ocr_method_select(cfg))
-        return
-
-    if data.startswith("ocrmethodset_"):
-        choice = data.split("_", 1)[1]
-        cfg["ocr_method"] = None if choice == "default" else choice
-        await save_user_config(user_id)
-        await safe_answer(query, "OCR method updated")
-        await safe_edit(query.message, "👁 **OCR Method:**", reply_markup=kb_ocr_method_select(cfg))
-        return
-
-    if data == "detect_transmode_open":
-        await safe_edit(query.message, "🔀 **Translation Mode:**", reply_markup=kb_translation_mode_select(cfg))
-        return
-
-    if data.startswith("transmodeset_"):
-        choice = data.split("_", 1)[1]
-        cfg["translation_mode"] = None if choice == "default" else choice
-        await save_user_config(user_id)
-        await safe_answer(query, "Translation mode updated")
-        await safe_edit(query.message, "🔀 **Translation Mode:**", reply_markup=kb_translation_mode_select(cfg))
-        return
-
-    if data == "detect_reset_all":
-        for field in (
-            "confidence", "conjoined_confidence", "panel_confidence", "seg_model",
-            "conjoined_detection", "ocr_method", "translation_mode",
-        ):
-            cfg[field] = None
-        await save_user_config(user_id)
-        await safe_answer(query, "Detection settings reset to Original/Default")
-        await safe_edit(
-            query.message,
-            "🎯 **Detection Settings (YOLO/OCR)**\nAll settings reset to Original/Default.",
-            reply_markup=kb_detection_menu(cfg)
-        )
-        return
     # ---- Extended settings: group menu open ----
     if data.startswith("xf_group_"):
         group = data[len("xf_group_"):]
@@ -1513,14 +888,33 @@ async def handle_callbacks(client, query: CallbackQuery):
         return
 
 
+    # ---- Manual (JSON) mode buttons ----
+    if data.startswith("mrender_"):
+        idx = int(data.split("_", 1)[1])
+        mj = manual_jobs.get(user_id)
+        entry = mj["files"].get(idx) if mj else None
+        if not entry or entry["status"] == "done":
+            await safe_answer(query, "Nothing to render.", show_alert=True)
+            return
+        if entry["status"] == "rendering":
+            await safe_answer(query, "Already rendering.", show_alert=True)
+            return
+        await safe_edit(query.message, f"🖌 Starting pass 2 for file {idx}...")
+        run_job(manual_render_file(client, user_id, idx, query.message), query.message, user_id)
+        return
+
+    if data.startswith("mmissing_"):
+        await manual_send_missing(client, query, user_id, int(data.split("_", 1)[1]))
+        return
+
     if data == "menu_backup":
         await safe_edit(
             query.message,
             "💾 **Backup Settings**\n"
-            "Export your full settings (language, font, appearance, "
+            "Export your full settings (language, font, Comic-Translate, "
             "API, prompts, output format) as a JSON file you can save, or "
             "import a previously exported JSON file to restore/copy a config.\n\n"
-            "**Note:** By exporting this JSON, you can also manually edit all 70+ hidden parameters from `main.py`!",
+            "**Note:** The exported JSON also lets you edit all Comic-Translate (`ct_*`) parameters by hand.",
             reply_markup=kb_backup_menu()
         )
         return
@@ -1667,6 +1061,11 @@ async def receive_files(client, message: Message):
         await message.reply_text("\n".join(report_lines), reply_markup=kb_main_menu(cfg))
         return
 
+    mj = manual_jobs.get(user_id)
+    if mj and message.document and (message.document.file_name or "").lower().endswith((".json", ".txt")):
+        await handle_manual_json(client, message, user_id, mj)
+        return
+
     queue = pending_files.get(user_id)
     if not queue or not queue.get("collecting"):
         await message.reply_text("ℹ️ Send `/translate` first and select an upload type.")
@@ -1715,72 +1114,6 @@ async def handle_reply_capture(client, message: Message):
         await message.reply_text(f"✅ {pretty} updated.", reply_markup=kb_api_menu(cfg))
         return
 
-    if kind == "appear_field":
-        field = pending_reply["extra"]["field"]
-        pretty = {
-            "min_font_size": "Min Font Size (px)",
-            "max_font_size": "Max Font Size (px)",
-            "line_spacing_mult": "Line Spacing Multiplier",
-            "padding_pixels": "Bubble Padding (px)",
-            "supersampling_factor": "Supersampling Factor",
-            "badness_exponent": "Line Badness Exponent",
-            "hyphen_penalty": "Hyphen Penalty",
-            "hyphenation_min_word_length": "Hyphenation Min Word Length",
-            "match_original_style_tolerance": "Copy-Style Size Tolerance",
-        }.get(field, field)
-        font_fields = {"min_font_size", "max_font_size", "line_spacing_mult", "match_original_style_tolerance"}
-        back_kb = kb_appear_font_menu(cfg) if field in font_fields else kb_appear_layout_menu(cfg)
-
-        if text.lower() == "default":
-            cfg[field] = None
-            await save_user_config(user_id)
-            awaiting_reply.pop(user_id, None)
-            await message.reply_text(f"✅ {pretty} reset to Original/Default.", reply_markup=back_kb)
-            return
-
-        int_fields = {"min_font_size", "max_font_size", "supersampling_factor", "hyphenation_min_word_length"}
-        is_int_field = field in int_fields
-        # Copy-Style tolerance may legitimately be 0.0 (pin to the measured size exactly).
-        zero_ok_fields = {"match_original_style_tolerance"}
-        try:
-            value = int(text) if is_int_field else float(text)
-            if value < 0 or (value == 0 and field not in zero_ok_fields):
-                raise ValueError
-        except ValueError:
-            hint = "a positive whole number (e.g. `14`)" if is_int_field else "a positive decimal (e.g. `1.2`)"
-            await message.reply_text(f"❌ Please reply with {hint}, or `default` to reset. Try again.")
-            return
-
-        range_checks = {
-            "supersampling_factor": (1, 4),
-            "badness_exponent": (2, 4),
-            "hyphen_penalty": (100, 2000),
-            "hyphenation_min_word_length": (4, 10),
-            "padding_pixels": (2, 12),
-            "match_original_style_tolerance": (0.0, 1.0),
-        }
-        if field in range_checks:
-            lo, hi = range_checks[field]
-            if not (lo <= value <= hi):
-                await message.reply_text(f"❌ {pretty} should be between {lo} and {hi}. Try again.")
-                return
-
-        if field in ("min_font_size", "max_font_size"):
-            other_field = "max_font_size" if field == "min_font_size" else "min_font_size"
-            other_value = cfg.get(other_field)
-            if other_value is not None:
-                if field == "min_font_size" and value > other_value:
-                    await message.reply_text(f"❌ Min Font Size ({value}) can't be greater than Max Font Size ({other_value}). Try again.")
-                    return
-                if field == "max_font_size" and value < other_value:
-                    await message.reply_text(f"❌ Max Font Size ({value}) can't be less than Min Font Size ({other_value}). Try again.")
-                    return
-
-        cfg[field] = value
-        await save_user_config(user_id)
-        awaiting_reply.pop(user_id, None)
-        await message.reply_text(f"✅ {pretty} set to `{value}`.", reply_markup=back_kb)
-        return
     if kind == "xf_field":
         key = pending_reply["extra"]["key"]
         meta = FIELD_REGISTRY[key]
@@ -1813,35 +1146,6 @@ async def handle_reply_capture(client, message: Message):
         await message.reply_text(f"✅ {meta['label']} set to `{value}`.", reply_markup=back_kb)
         return
 
-
-    if kind == "detect_field":
-        field = pending_reply["extra"]["field"]
-        pretty = {
-            "confidence": "Bubble Confidence",
-            "conjoined_confidence": "Conjoined Confidence",
-            "panel_confidence": "Panel Confidence",
-        }.get(field, field)
-
-        if text.lower() == "default":
-            cfg[field] = None
-            await save_user_config(user_id)
-            awaiting_reply.pop(user_id, None)
-            await message.reply_text(f"✅ {pretty} reset to Original/Default.", reply_markup=kb_detection_menu(cfg))
-            return
-
-        try:
-            value = float(text)
-            if not (0.0 <= value <= 1.0):
-                raise ValueError
-        except ValueError:
-            await message.reply_text(f"❌ Please reply with a decimal between 0.0 and 1.0 (e.g. `0.6`), or `default` to reset. Try again.")
-            return
-
-        cfg[field] = value
-        await save_user_config(user_id)
-        awaiting_reply.pop(user_id, None)
-        await message.reply_text(f"✅ {pretty} set to `{value}`.", reply_markup=kb_detection_menu(cfg))
-        return
 
     if kind == "prompt_name":
         prompt_kind = pending_reply["extra"]["kind"]
@@ -2002,126 +1306,10 @@ def build_dynamic_system_instruction(cfg):
         f"Produce strictly the final targeted localization stream mapping blocks directly."
     )
 
-# ================= MangaTranslator CLI Mappings =================
-_cli_help_cache = {"text": None}
-
-def _get_main_help_text():
-    if _cli_help_cache["text"] is None:
-        try:
-            result = subprocess.run(
-                ["python", "MangaTranslator/main.py", "--help"],
-                capture_output=True, text=True, timeout=30
-            )
-            _cli_help_cache["text"] = (result.stdout or "") + (result.stderr or "")
-        except Exception:
-            _cli_help_cache["text"] = ""
-    return _cli_help_cache["text"]
-
-def cli_supports_flag(flag):
-    return flag in _get_main_help_text()
-
-# Master CLI Flag Mapper
-CLI_MAPPINGS = {
-    # --- rendering ---
-    "min_font_size": ("--min-font-size", "val"), "max_font_size": ("--max-font-size", "val"),
-    "line_spacing_mult": ("--line-spacing-mult", "val"), "padding_pixels": ("--padding-pixels", "val"),
-    "supersampling_factor": ("--supersampling-factor", "val"),
-    "auto_vertical_text": ("--auto-vertical-text", "bool_toggle"), "use_ligatures": ("--use-ligatures", "bool_toggle"),
-    "hyphenate_before_scaling": ("--hyphenate-before-scaling", "bool_toggle"),
-    "detach_trailing_punctuation": ("--detach-trailing-punctuation", "bool_toggle"),
-    "hyphenation_min_word_length": ("--hyphenation-min-word-length", "val"), "badness_exponent": ("--badness-exponent", "val"),
-    "auto_font_size": ("--auto-font-size", "bool_toggle"), "auto_font_size_scale": ("--auto-font-size-scale", "val"),
-    "vertical_line_spacing_mult": ("--vertical-line-spacing-mult", "val"), "vertical_font_size_mult": ("--vertical-font-size-mult", "val"),
-    # --- LLM / translation ---
-    "temperature": ("--temperature", "val"), "top_p": ("--top-p", "val"), "top_k": ("--top-k", "val"),
-    "max_tokens": ("--max-tokens", "val"), "translation_mode": ("--translation-mode", "val"),
-    "use_custom_sampling": ("--custom-sampling", "bool_toggle"), "ocr_method": ("--ocr-method", "val"),
-    "reasoning_effort": ("--reasoning-effort", "val"), "effort": ("--effort", "val"), "verbosity": ("--verbosity", "val"),
-    "service_tier": ("--service-tier", "val"), "opencode_tier": ("--opencode-tier", "val"),
-    "reading_direction": ("--reading-direction", "val"), "enable_web_search": ("--enable-web-search", "bool_toggle"),
-    "enable_code_execution": ("--enable-code-execution", "bool_toggle"), "media_resolution": ("--media-resolution", "val"),
-    "media_resolution_bubbles": ("--media-resolution-bubbles", "val"), "media_resolution_context": ("--media-resolution-context", "val"),
-    "image_detail": ("--image-detail", "val"), "send_full_page_context": ("--full-page-context", "bool_toggle"),
-    "ocr_correction": ("--ocr-correction", "bool_toggle"), "ero_doujinshi_mode": ("--ero-doujinshi-mode", "bool_toggle"),
-    "force_cache_translations": ("--force-cache-translations", "bool_toggle"),
-    "batch_terminology_memory": ("--batch-terminology-memory", "bool_toggle"), "batch_glossary_file": ("--batch-glossary-file", "val"),
-    # --- detection / cleaning ---
-    "confidence": ("--confidence", "val"), "conjoined_confidence": ("--conjoined-confidence", "val"),
-    "panel_confidence": ("--panel-confidence", "val"), "seg_model": ("--seg-model", "val"),
-    "conjoined_detection": ("--conjoined-detection", "bool_toggle"), "use_panel_sorting": ("--use-panel-sorting", "bool_toggle"),
-    "text_segmentation": ("--text-segmentation", "bool_toggle"),
-    "scale_threshold_to_background": ("--scale-threshold-to-background", "bool_toggle"),
-    "inpaint_colored_bubbles": ("--inpaint-colored-bubbles", "bool_toggle"), "use_otsu_threshold": ("--use-otsu-threshold", "bool_toggle"),
-    "thresholding_value": ("--thresholding-value", "val"), "roi_shrink_px": ("--roi-shrink-px", "val"),
-    "whiteout_conjoined_bubbles": ("--whiteout-conjoined-bubbles", "bool_toggle"),
-    "resize_method": ("--resize-method", "val"), "image_upscale_mode": ("--image-upscale-mode", "val"),
-    "image_upscale_factor": ("--image-upscale-factor", "val"), "image_upscale_model": ("--image-upscale-model", "val"),
-    "split_long_strips": ("--split-long-strips", "bool_toggle"), "core_output_format": ("--output-format", "val"),
-    "jpeg_quality": ("--jpeg-quality", "val"), "png_compression": ("--png-compression", "val"),
-    "auto_scale": ("--auto-scale", "bool_toggle"), "bubble_min_side_pixels": ("--bubble-min-side-pixels", "val"),
-    "context_image_max_side_pixels": ("--context-image-max-side-pixels", "val"),
-    # --- batch / perf ---
-    "parallel_requests": ("--parallel-requests", "val"),
-    "batch_parallel_within_pages": ("--batch-parallel-within-pages", "bool_toggle"),
-    "batch_previous_context_images": ("--batch-previous-context-images", "val"),
-    "batch_previous_context_texts": ("--batch-previous-context-texts", "val"),
-    "retry_failed_once": ("--retry-failed-once", "bool_toggle"), "overlap_llm_with_inpaint": ("--overlap-llm-with-inpaint", "bool_toggle"),
-    "verbose": ("--verbose", "bool_toggle"), "hf_cache": ("--hf-cache", "bool_toggle"),
-    "cpu": ("--cpu", "bool_toggle"), "cleaning_only": ("--cleaning-only", "bool_toggle"), "upscaling_only": ("--upscaling-only", "bool_toggle"),
-    "test_mode": ("--test-mode", "bool_toggle"),
-    # --- OSB (outside-bubble text) ---
-    "osb_inpainting_method": ("--osb-inpainting-method", "val"), "osb_inpainting_backend": ("--osb-inpainting-backend", "val"),
-    "osb_inpainting_steps": ("--osb-inpainting-steps", "val"),
-    "osb_sdnq_quant": ("--osb-sdnq-quant", "val"), "osb_sdnq_low_vram": ("--osb-sdnq-low-vram", "bool_toggle"),
-    "osb_sdcpp_cache_mode": ("--osb-sdcpp-cache-mode", "val"), "osb_sdcpp_diffusion_quant": ("--osb-sdcpp-diffusion-quant", "val"),
-    "osb_sdcpp_text_encoder_quant": ("--osb-sdcpp-text-encoder-quant", "val"),
-    "osb_upscale_small_crops": ("--osb-upscale-small-crops", "bool_toggle"),
-    "osb_group_inpainting_regions": ("--osb-group-inpainting-regions", "bool_toggle"),
-    "osb_preserve_art": ("--osb-preserve-art", "bool_toggle"), "osb_luminance_correction": ("--osb-luminance-correction", "bool_toggle"),
-    "osb_kontext_residual_threshold": ("--osb-kontext-residual-threshold", "val"),
-    "osb_seed": ("--osb-seed", "val"), "osb_max_font_size": ("--osb-max-font-size", "val"),
-    "osb_min_font_size": ("--osb-min-font-size", "val"), "osb_use_ligatures": ("--osb-use-ligatures", "bool_toggle"),
-    "osb_outline_ratio": ("--osb-outline-ratio", "val"), "osb_line_spacing_mult": ("--osb-line-spacing-mult", "val"),
-    "osb_padding_pixels": ("--osb-padding-pixels", "val"), "osb_auto_vertical_text": ("--osb-auto-vertical-text", "bool_toggle"),
-    "osb_vertical_line_spacing_mult": ("--osb-vertical-line-spacing-mult", "val"),
-    "osb_vertical_font_size_mult": ("--osb-vertical-font-size-mult", "val"),
-    "osb_bbox_expansion_width": ("--osb-bbox-expansion-width", "val"), "osb_bbox_expansion_height": ("--osb-bbox-expansion-height", "val"),
-    "osb_render_expansion_narrow": ("--osb-render-expansion-narrow", "val"), "osb_render_expansion_tiny": ("--osb-render-expansion-tiny", "val"),
-    "osb_render_expansion_aspect_threshold": ("--osb-render-expansion-aspect-threshold", "val"),
-    "osb_render_expansion_area_threshold": ("--osb-render-expansion-area-threshold", "val"),
-    "osb_text_box_proximity_ratio": ("--osb-text-box-proximity-ratio", "val"), "osb_confidence": ("--osb-confidence", "val"),
-    "osb_caption_boxes_only": ("--osb-caption-boxes-only", "bool_toggle"),
-    "osb_recover_missed_text": ("--osb-recover-missed-text", "bool_toggle"),
-    "osb_filter_false_positives": ("--osb-filter-false-positives", "bool_toggle"),
-    "osb_follow_tilt": ("--osb-follow-tilt", "bool_toggle"),
-    "osb_min_area_ignore_ratio": ("--osb-min-area-ignore-ratio", "val"), "osb_min_side_pixels": ("--osb-min-side-pixels", "val"),
-}
-
-def cli_append_flag(cmd, flag, val_type, val):
-    """Append one mapped setting to `cmd`, but ONLY if the installed engine's --help lists the flag
-    (so a flag that doesn't exist in this MangaTranslator version is skipped, never crashes the job).
-    bool_toggle: True -> --flag, False -> --no-flag (argparse BooleanOptionalAction style)."""
-    if val is None:
-        return
-    if val_type == "val":
-        if str(val).strip() in ("", "default"):
-            return
-        if flag == "--osb-inpainting-steps" and str(val) == "0":
-            return
-        if cli_supports_flag(flag):
-            cmd += [flag, str(val)]
-    elif val_type == "bool_toggle":
-        if val is True and cli_supports_flag(flag):
-            cmd.append(flag)
-        elif val is False:
-            neg = "--no-" + flag[2:]
-            if cli_supports_flag(neg):
-                cmd.append(neg)
-
 # ================= Shared Engine Runner (live logs + stall timeout) =================
-# Local OCR methods (manga-ocr / paddleocr-vl / paddleocr-classic / paddleocr-classic-v5) can silently hang on a CPU-only
-# Actions runner - either a slow/rate-limited first-time weight download, or
-# just very slow CPU inference on a VLM like PaddleOCR-VL. Previously all
+# The engine can silently hang on a CPU-only Actions runner - either a
+# slow/rate-limited first-time model download, or just very slow CPU
+# inference. Previously all
 # engine output was captured via PIPE and only printed after the process
 # exited (process.communicate()), so a stuck run produced ZERO log output
 # until killed - making it impossible to tell "hung" from "slow" from the
@@ -2131,7 +1319,8 @@ ENGINE_STALL_TIMEOUT = int(os.environ.get("ENGINE_STALL_TIMEOUT", "900"))  # 15 
 
 async def run_engine_subprocess(cmd, env, status_msg, progress_dir=None, total_images=1,
                                  mode_label="Engine", stage_label="🧠 Running", file_idx=1,
-                                 total_files=1, cancel_check=None, base_pct=40, pct_span=40):
+                                 total_files=1, cancel_check=None, base_pct=40, pct_span=40,
+                                 progress_exts=None):
     """
     Runs `cmd` with live-streamed output and a stall timeout based on new
     files appearing in `progress_dir` (if given). Returns a dict:
@@ -2174,7 +1363,7 @@ async def run_engine_subprocess(cmd, env, status_msg, progress_dir=None, total_i
 
         now = loop.time()
         if progress_dir and os.path.exists(progress_dir):
-            done_count = len([f for f in os.listdir(progress_dir) if f.lower().endswith(IMAGE_EXTS)])
+            done_count = len([f for f in os.listdir(progress_dir) if f.lower().endswith(progress_exts or IMAGE_EXTS)])
         else:
             done_count = 0
 
@@ -2210,9 +1399,9 @@ async def run_engine_subprocess(cmd, env, status_msg, progress_dir=None, total_i
     }
 
 # ================= Comic-Translate engine (CPU / GitHub Actions) =================
-# A second translation engine selectable via /settings -> Engine. It runs ct_cli.py (next to this
-# file) inside its OWN virtualenv so its numpy/PySide6/onnxruntime versions can never clash with
-# MangaTranslator's. Everything is bootstrapped automatically on the first job.
+# The translation engine. It runs ct_cli.py (next to this file) inside its OWN virtualenv so its
+# numpy/PySide6/onnxruntime versions can never clash with the bot's. Everything is bootstrapped
+# automatically on the first job.
 CT_RUNTIME_DIR = BASE_DIR / "ct_runtime"
 CT_VENV_DIR = CT_RUNTIME_DIR / "venv"
 CT_REPO_DIR = CT_RUNTIME_DIR / "comic-translate"
@@ -2328,21 +1517,28 @@ def _ct_pick_font(cfg):
             return str(CT_FONT_DIR / name)
     return None
 
-def build_comic_command(cfg, input_dir, output_dir, job_root, file_idx, system_instruction):
-    """Returns (cmd, env, report_path, error). `error` is a string when the settings can't be used."""
-    prov = CT_PROVIDERS.get(cfg.get("provider"))
-    if not prov:
-        return None, None, None, (f"Provider `{cfg.get('provider')}` has no built-in endpoint for Comic-Translate. "
-                                  f"Use **OpenAI-Compatible** with its URL, or switch the engine back to MangaTranslator.")
-    ct_prov, needs_url = prov
-    base_url = (cfg.get("api_url") or "").strip() if needs_url else ""
-    if needs_url and not base_url:
-        return None, None, None, "OpenAI-Compatible needs an API URL (Provider & API menu)."
-    if not (cfg.get("api_key") or "").strip():
-        return None, None, None, "API key is empty (Provider & API menu)."
+def build_comic_command(cfg, input_dir, output_dir, job_root, file_idx, system_instruction,
+                        mode="auto", state_dir=None, texts_out=None, translations=None, job=None, total_files=1):
+    """Returns (cmd, env, report_path, error). `error` is a string when the settings can't be used.
+    mode: "auto" = API translation | "ocr" / "render" = manual (JSON) pass 1 / pass 2 (no provider needed)."""
+    manual = mode in ("ocr", "render")
+    if manual:
+        ct_prov, base_url = "Manual", ""
+    else:
+        prov = CT_PROVIDERS.get(cfg.get("provider"))
+        if not prov:
+            return None, None, None, (f"Provider `{cfg.get('provider')}` has no built-in endpoint for Comic-Translate. "
+                                      f"Use **OpenAI-Compatible** with its URL in the Provider & API menu.")
+        ct_prov, needs_url = prov
+        base_url = (cfg.get("api_url") or "").strip() if needs_url else ""
+        if needs_url and not base_url:
+            return None, None, None, "OpenAI-Compatible needs an API URL (Provider & API menu)."
+        if not (cfg.get("api_key") or "").strip():
+            return None, None, None, "API key is empty (Provider & API menu)."
     font_path = _ct_pick_font(cfg)
-    if not font_path:
+    if not font_path and mode != "ocr":
         return None, None, None, "No font available for Comic-Translate (default font download failed and no font set)."
+    font_path = font_path or ""
 
     def pick(key, default):
         v = cfg.get(key)
@@ -2356,7 +1552,7 @@ def build_comic_command(cfg, input_dir, output_dir, job_root, file_idx, system_i
         "source_lang": CT_SRC_NAMES.get(cfg.get("source_lang", "auto"), "Auto"),
         "target_lang": {"Urdu": "Urdu (script)", "Hindi": "Hindi (Devanagari)"}.get(target, target),
         "osb_blur": pick("ct_osb_blur", "off"),
-        "ocr_model": "Default", "inpainter": "OpenCV" if pick("ct_inpainter", "LaMa") == "LaMa" else cfg["ct_inpainter"],
+        "ocr_model": "Default", "inpainter": pick("ct_inpainter", "LaMa"),
         "hd_strategy": pick("ct_hd_strategy", "Resize"), "resize_limit": int(pick("ct_resize_limit", 1024)),
         "provider": ct_prov, "model": cfg.get("model_name") or "", "custom_base_url": base_url,
         "temperature": float(pick("ct_temperature", 0.4)), "send_image": bool(pick("ct_send_image", True)),
@@ -2369,18 +1565,25 @@ def build_comic_command(cfg, input_dir, output_dir, job_root, file_idx, system_i
         "use_bubble_area": bool(pick("ct_use_bubble_area", True)), "use_raqm": script_target,
         "split_strips": bool(pick("ct_split_strips", True)), "chunk_ratio": float(pick("ct_chunk_ratio", 2.0)),
         "jpg_quality": 95, "debug": False,
+        "job": job or {}, "file_index": file_idx, "total_files": total_files,
     }
-    cfg_path = os.path.join(job_root, f"ct_cfg_{file_idx:03d}.json")
-    report_path = os.path.join(job_root, f"ct_report_{file_idx:03d}.json")
+    cfg_path = os.path.join(job_root, f"ct_cfg_{mode}_{file_idx:03d}.json")
+    report_path = os.path.join(job_root, f"ct_report_{mode}_{file_idx:03d}.json")
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(ct_cfg, f, ensure_ascii=False)   # the API key is NOT written to disk
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
     env["QT_QPA_PLATFORM"] = "offscreen"
-    env["CT_API_KEY"] = cfg["api_key"].strip()
+    env["CT_API_KEY"] = "" if manual else cfg["api_key"].strip()
     env.pop("PYTHONPATH", None)   # keep the bot's own site-packages out of the venv process
     cmd = [str(_ct_python()), "-W", "ignore", str(CT_CLI), "--repo", str(CT_REPO_DIR),
            "--input", input_dir, "--output", output_dir, "--config", cfg_path, "--report", report_path]
+    if manual:
+        cmd += ["--mode", mode, "--state", state_dir]
+        if mode == "ocr":
+            cmd += ["--texts-out", texts_out]
+        else:
+            cmd += ["--translations", translations]
     return cmd, env, report_path, None
 
 def comic_report_note(report_path):
@@ -2407,7 +1610,7 @@ async def execute_manga_pipeline(client, status_msg: Message, user_id: int):
         await safe_edit(
             status_msg,
             "📝 **Novel content type isn't supported by this pipeline yet.**\n\n"
-            "This bot's engine (MangaTranslator) is built around detecting and "
+            "This bot's engine (Comic-Translate) is built around detecting and "
             "redrawing speech bubbles in comic/manga art - it has no bubbles to "
             "find in prose text, so running it here would waste API calls and "
             "likely produce broken output.\n\n"
@@ -2425,22 +1628,18 @@ async def execute_manga_pipeline(client, status_msg: Message, user_id: int):
 
     job_root = os.path.join(BASE_STAGING, str(user_id))
     translated_dir = os.path.join(job_root, "translated")
-    font_dir_for_run = os.path.join(job_root, "fonts")
     is_resuming = user_id in paused_jobs
     if os.path.exists(job_root) and not is_resuming:
         shutil.rmtree(job_root)
     os.makedirs(translated_dir, exist_ok=True)
-    os.makedirs(font_dir_for_run, exist_ok=True)
-
-    if cfg.get("font_name"):
-        src_font = FONTS_DIR / cfg["font_name"]
-        if src_font.exists():
-            shutil.copy(src_font, font_dir_for_run)
 
     total_files = len(files)
-    all_translated_outputs = []  
-    failure_reasons = []  
+    all_translated_outputs = []
+    failure_reasons = []
     resume_from = paused_jobs.pop(user_id, {}).get("stopped_at_file") or 1
+    manual = is_manual(cfg)
+    mj = {"token": secrets.token_hex(3), "job_root": job_root, "total_files": total_files,
+          "files": {}, "lock": asyncio.Lock()} if manual else None
 
     for file_idx, source_message in enumerate(files, start=1):
         if file_idx < resume_from:
@@ -2448,6 +1647,12 @@ async def execute_manga_pipeline(client, status_msg: Message, user_id: int):
 
         job = active_jobs.get(user_id)
         if job and job["cancel"]:
+            if manual:      # nothing to resume in manual mode: drop the half-finished pass 1
+                active_jobs.pop(user_id, None)
+                pending_files.pop(user_id, None)
+                shutil.rmtree(job_root, ignore_errors=True)
+                await safe_edit(status_msg, "🛑 **Cancelled.** Manual job discarded.")
+                return
             await handle_job_cancelled(client, status_msg, user_id, translated_dir)
             return
 
@@ -2486,53 +1691,11 @@ async def execute_manga_pipeline(client, status_msg: Message, user_id: int):
 
         dynamic_system_instruction = build_dynamic_system_instruction(cfg)
 
-        subprocess_env = os.environ.copy()
-        subprocess_env['PYTHONUNBUFFERED'] = '1'
-        subprocess_env['INPUT_LANG'] = cfg['source_lang']
-        subprocess_env['PROVIDER'] = cfg['provider']
-        subprocess_env['API_URL'] = cfg['api_url']
-        subprocess_env['API_KEY'] = cfg['api_key']
-        apply_provider_key_env(subprocess_env, cfg)
-        subprocess_env['MODEL_NAME'] = cfg['model_name']
-        subprocess_env['SPECIAL_INS'] = dynamic_system_instruction
-
         file_translated_dir = os.path.join(translated_dir, f"file_{file_idx:03d}")
         os.makedirs(file_translated_dir, exist_ok=True)
 
-        # Tall manhwa/webtoon pages routinely exceed
-        # PIL's default ~89-megapixel DecompressionBombWarning threshold. This is
-        # expected content for this bot, not an actual attack, so we silence it
-        # via a `-W` interpreter flag on the command itself (not PYTHONWARNINGS,
-        # which caused "Invalid -W option ignored" errors here before due to
-        # env-var parsing/quoting differences across shells). The filter format
-        # is "action:message:category:module", and DecompressionBombWarning is
-        # a UserWarning subclass, so filtering on UserWarning with the message
-        # prefix "Image size" catches it without needing PIL importable yet.
-        cmd = [
-            "python",
-            "-W", "ignore:Image size:UserWarning",
-            "MangaTranslator/main.py",
-            "--input", input_dir,
-            "--output", file_translated_dir,
-            "--batch",
-            "--font-dir", font_dir_for_run,
-            "--input-language", cfg['source_lang'],
-            "--output-language", cfg['target_lang'],
-            "--provider", cfg['provider'],
-            "--openai-compatible-url", cfg['api_url'],
-            "--openai-compatible-api-key", cfg['api_key'],
-            "--model-name", cfg['model_name'],
-            "--special-instructions", dynamic_system_instruction
-        ]
-
-        if cfg.get("osb_enabled", True) and cli_supports_flag("--osb-enable"):
-            cmd.append("--osb-enable")
-            if cli_supports_flag("--osb-font-dir"):
-                cmd += ["--osb-font-dir", font_dir_for_run]
-
         # SAFETY NET: strip any choice-restricted field holding an invalid value
-        # (e.g. a stale/hand-edited translation_mode like "contextual") before it
-        # can reach main.py's argparse and abort the whole job with "invalid choice".
+        # before it can reach ct_cli.py and abort the whole job.
         last_minute_cleared = sanitize_cfg_values(cfg)
         if last_minute_cleared:
             await save_user_config(user_id)
@@ -2540,38 +1703,35 @@ async def execute_manga_pipeline(client, status_msg: Message, user_id: int):
             await safe_edit(
                 status_msg,
                 f"⚠️ Corrected invalid setting(s) before running: {bad_list} "
-                f"(reset to engine default). Continuing..."
+                f"(reset to default). Continuing..."
             )
 
+        await safe_edit(
+            status_msg,
+            build_status_text(mode_label, "🛠 Preparing Comic-Translate (first run installs deps + models)", file_idx, total_files, 0, total_images, 30),
+            reply_markup=kb_cancel_only()
+        )
+        setup_err = await ensure_comic_engine()
+        if setup_err:
+            await safe_edit(status_msg, f"❌ **Comic-Translate setup failed:**\n```\n{setup_err[-900:]}\n```")
+            active_jobs.pop(user_id, None)
+            return
 
-        # INJECT ALL CUSTOM PARAMETERS
-        for key, config_meta in CLI_MAPPINGS.items():
-            flag, val_type = config_meta
-            val = cfg.get(key)
-            if key == "osb_inpainting_method" and val in (None, "default", "lama_manga"):
-                val = "opencv"   # LaMa removed: OpenCV is much faster on CPU
-            cli_append_flag(cmd, flag, val_type, val)
+        if manual:
+            # Manual (JSON) mode, pass 1: detect + OCR only, send the JSON, translate nothing here.
+            outcome = await manual_pass1(client, status_msg, user_id, cfg, mj, source_message, file_idx,
+                                         total_files, input_dir, job_root, mode_label, total_images,
+                                         dynamic_system_instruction)
+            if outcome == "abort":
+                return
+            continue
 
-        # ---- Engine switch: Comic-Translate replaces the command; everything else stays identical ----
-        use_comic = cfg.get("engine") == "comic"
-        ct_report = None
-        if use_comic:
-            await safe_edit(
-                status_msg,
-                build_status_text(mode_label, "🛠 Preparing Comic-Translate (first run installs deps + models)", file_idx, total_files, 0, total_images, 30),
-                reply_markup=kb_cancel_only()
-            )
-            setup_err = await ensure_comic_engine()
-            if setup_err:
-                await safe_edit(status_msg, f"❌ **Comic-Translate setup failed:**\n```\n{setup_err[-900:]}\n```")
-                active_jobs.pop(user_id, None)
-                return
-            cmd, subprocess_env, ct_report, ct_err = build_comic_command(
-                cfg, input_dir, file_translated_dir, job_root, file_idx, dynamic_system_instruction)
-            if ct_err:
-                await safe_edit(status_msg, f"❌ **Comic-Translate config problem:** {ct_err}")
-                active_jobs.pop(user_id, None)
-                return
+        cmd, subprocess_env, ct_report, ct_err = build_comic_command(
+            cfg, input_dir, file_translated_dir, job_root, file_idx, dynamic_system_instruction)
+        if ct_err:
+            await safe_edit(status_msg, f"❌ **Comic-Translate config problem:** {ct_err}")
+            active_jobs.pop(user_id, None)
+            return
 
         await safe_edit(status_msg, 
             build_status_text(mode_label, "🧠 OCR + Translation running", file_idx, total_files, 0, total_images, 40),
@@ -2598,8 +1758,8 @@ async def execute_manga_pipeline(client, status_msg: Message, user_id: int):
                     status_msg,
                     f"⏱️ **File {file_idx}/{total_files} stalled for over {ENGINE_STALL_TIMEOUT // 60} min "
                     f"with no new output image — killed.**\n"
-                    f"This usually means the local OCR model (manga-ocr/paddleocr-vl/paddleocr-classic/paddleocr-classic-v5) is stuck "
-                    f"downloading weights or hanging on CPU inference.\n"
+                    f"This usually means Comic-Translate is stuck downloading models "
+                    f"or hanging on CPU inference.\n"
                     f"**Last engine output:**\n```\n{tail[-800:]}\n```"
                 )
                 active_jobs.pop(user_id, None)
@@ -2635,41 +1795,35 @@ async def execute_manga_pipeline(client, status_msg: Message, user_id: int):
             )
             continue
 
-        ct_note = comic_report_note(ct_report) if (use_comic and ct_report) else ""
+        ct_note = comic_report_note(ct_report) if ct_report else ""
         try:
-            if cfg['output_format'] == 'img':
-                image_files = sorted(
-                    [f for f in os.listdir(file_translated_dir) if f.lower().endswith(IMAGE_EXTS)]
-                )
-                archive_base = os.path.join(job_root, f"raw_images_{file_idx:03d}")
-                shutil.make_archive(archive_base, "zip", file_translated_dir)
-                raw_zip_path = f"{archive_base}.zip"
-                await client.send_document(
-                    source_message.chat.id,
-                    document=raw_zip_path,
-                    caption=(
-                        f"💥 **File {file_idx}/{total_files} done!**\n"
-                        f"📦 Format: `Raw Images (.ZIP)`\n"
-                        f"🖼 Frames: `{len(image_files)}`{ct_note}"
-                    )
-                )
-                all_translated_outputs.append((file_idx, raw_zip_path))
-            else:
-                output_path = package_output(file_translated_dir, job_root, file_idx, cfg['output_format'], source_message=source_message)
-                all_translated_outputs.append((file_idx, output_path))
-                await client.send_document(
-                    source_message.chat.id,
-                    document=output_path,
-                    caption=(
-                        f"💥 **File {file_idx}/{total_files} done!**\n"
-                        f"📦 Format: `.{cfg['output_format'].upper()}`\n"
-                        f"🖼 Frames: `{total_images}`{ct_note}"
-                    )
-                )
+            delivered_path = await deliver_output(client, cfg, source_message, file_idx, total_files,
+                                                  file_translated_dir, job_root, total_images, ct_note)
+            all_translated_outputs.append((file_idx, delivered_path))
         except Exception as send_err:
             await safe_edit(status_msg, f"❌ **Failed to send file {file_idx}/{total_files}:**\n`{send_err}`")
             active_jobs.pop(user_id, None)
             return
+
+    if manual:
+        # pass 1 is over for every file; now the user translates the JSON(s) and sends them back
+        pending_files.pop(user_id, None)
+        paused_jobs.pop(user_id, None)
+        active_jobs.pop(user_id, None)
+        if not mj["files"]:
+            await safe_edit(status_msg, "⚠️ **No text was found in any file**, so there is nothing to translate.")
+            shutil.rmtree(job_root, ignore_errors=True)
+            return
+        manual_jobs[user_id] = mj
+        nums = ", ".join(str(i) for i in sorted(mj["files"]))
+        await safe_edit(
+            status_msg,
+            f"✅ **Pass 1 done** (file(s): {nums}).\n"
+            f"✍️ Translate the JSON file(s) above in your chat model, then send the translated `.json` "
+            f"back here. The bot cleans + renders the pages as soon as it gets it.\n\n"
+            f"`/cancel` discards this job."
+        )
+        return
 
     if not all_translated_outputs:
         if failure_reasons:
@@ -2690,6 +1844,36 @@ async def execute_manga_pipeline(client, status_msg: Message, user_id: int):
     paused_jobs.pop(user_id, None)
     if os.path.exists(job_root):
         shutil.rmtree(job_root, ignore_errors=True)
+
+async def deliver_output(client, cfg, source_message, file_idx, total_files, translated_dir, job_root,
+                         total_images, ct_note=""):
+    """Package the rendered pages in the chosen output format and send them. Returns the sent file's path."""
+    if cfg['output_format'] == 'img':
+        image_files = sorted([f for f in os.listdir(translated_dir) if f.lower().endswith(IMAGE_EXTS)])
+        archive_base = os.path.join(job_root, f"raw_images_{file_idx:03d}")
+        shutil.make_archive(archive_base, "zip", translated_dir)
+        raw_zip_path = f"{archive_base}.zip"
+        await client.send_document(
+            source_message.chat.id,
+            document=raw_zip_path,
+            caption=(
+                f"💥 **File {file_idx}/{total_files} done!**\n"
+                f"📦 Format: `Raw Images (.ZIP)`\n"
+                f"🖼 Frames: `{len(image_files)}`{ct_note}"
+            )
+        )
+        return raw_zip_path
+    output_path = package_output(translated_dir, job_root, file_idx, cfg['output_format'], source_message=source_message)
+    await client.send_document(
+        source_message.chat.id,
+        document=output_path,
+        caption=(
+            f"💥 **File {file_idx}/{total_files} done!**\n"
+            f"📦 Format: `.{cfg['output_format'].upper()}`\n"
+            f"🖼 Frames: `{total_images}`{ct_note}"
+        )
+    )
+    return output_path
 
 def build_output_display_name(source_message, file_idx, ext):
     """Build the final filename shown to the user: '<original name> Translate by Yomi Manga Translator.<ext>'.
@@ -2739,6 +1923,344 @@ def package_output(source_dir, job_root, file_idx, output_format, source_message
         os.rename(f"{archive_base}.zip", final_path)
         return final_path
 
+# ================= Manual (JSON) mode =================
+# No API needed. Flow:
+#   pass 1  bot detects + OCRs every page -> sends a JSON file (instructions + blocks)
+#   you     give that JSON to any chat model, get the translated JSON back
+#   pass 2  you send the translated JSON here -> bot cleans the text away, renders your translation,
+#           packs the result in the chosen output format and sends it
+# Everything else (language, prompts, fonts, cleaner, render settings, output format) is shared with API mode.
+ID_RE = re.compile(r"^(f\d+_)?p\d+_b\d+$")
+SALVAGE_RE = re.compile(r'"id"\s*:\s*"((?:[^"\\]|\\.)*)"(?:(?!"id"\s*:).)*?"translation"\s*:\s*"((?:[^"\\]|\\.)*)"', re.S)
+
+def _manual_base_name(source_message, file_idx):
+    name = None
+    if source_message is not None and getattr(source_message, "document", None) and source_message.document.file_name:
+        name = os.path.splitext(source_message.document.file_name)[0]
+    return re.sub(r"[^\w .-]", "_", name or f"file_{file_idx:03d}").strip() or f"file_{file_idx:03d}"
+
+def collect_translations(obj, out=None):
+    """Find {block id: translation} anywhere in the JSON a chat model returned. Accepts our own structure,
+    a flat {id: text} map, or a list of blocks."""
+    if out is None:
+        out = {}
+    if isinstance(obj, dict):
+        if isinstance(obj.get("id"), str):
+            if isinstance(obj.get("translation"), str):
+                out[obj["id"]] = obj["translation"]
+        else:
+            for k, v in obj.items():
+                if isinstance(k, str) and ID_RE.match(k) and isinstance(v, str):
+                    out[k] = v
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                collect_translations(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            collect_translations(v, out)
+    return out
+
+def load_translations_text(text):
+    """Parse what the user sent back. Returns (header, {id: translation}, note).
+    Tolerates ```json fences, text around the JSON, and broken / truncated JSON (regex salvage)."""
+    t = text.lstrip("﻿").strip()
+    t = re.sub(r"^```[a-zA-Z]*\s*", "", t)
+    t = re.sub(r"\s*```$", "", t).strip()
+    candidates = [t]
+    starts = [i for i in (t.find("{"), t.find("[")) if i >= 0]
+    end = max(t.rfind("}"), t.rfind("]"))
+    if starts and end > min(starts):
+        candidates.append(t[min(starts):end + 1])
+    for c in candidates:
+        try:
+            data = json.loads(c)
+        except Exception:
+            continue
+        header = data.get("job") if isinstance(data, dict) and isinstance(data.get("job"), dict) else None
+        return header, collect_translations(data), None
+    found = {}
+    for bid, tr in SALVAGE_RE.findall(t):
+        try:
+            found[json.loads(f'"{bid}"')] = json.loads(f'"{tr}"')
+        except Exception:
+            pass
+    if not found:
+        return None, {}, "not valid JSON"
+    header = {}
+    m = re.search(r'"token"\s*:\s*"([0-9a-fA-F]+)"', t)
+    if m:
+        header["token"] = m.group(1)
+    m = re.search(r'"file"\s*:\s*(\d+)', t)
+    if m:
+        header["file"] = int(m.group(1))
+    return (header or None), found, f"the JSON was broken or cut off - recovered {len(found)} block(s) anyway"
+
+def pick_manual_file(mj, header, trs):
+    """Which file of the job does this translated JSON belong to? -> file index or None."""
+    open_files = {i: e for i, e in mj["files"].items()}
+    if isinstance(header, dict):
+        if header.get("token") and header.get("token") != mj["token"]:
+            return "stale"
+        try:
+            f = int(header.get("file"))
+            if f in open_files:
+                return f
+        except (TypeError, ValueError):
+            pass
+    score = {i: len(set(trs) & set(e["expected"])) for i, e in open_files.items()}
+    best = max(score.values(), default=0)
+    if best == 0:
+        return None
+    winners = [i for i, s in score.items() if s == best]
+    return winners[0] if len(winners) == 1 else None
+
+def manual_missing(entry):
+    return [i for i in entry["expected"] if i not in entry["tr"]]
+
+def build_missing_json(entry):
+    data = entry["json"]
+    pages = []
+    for p in data["pages"]:
+        blks = [b for b in p["blocks"] if b["id"] not in entry["tr"]]
+        if blks:
+            pages.append({"page": p["page"], "blocks": blks})
+    return {"instructions": data.get("instructions", ""), "job": data.get("job", {}), "pages": pages}
+
+def kb_manual_missing(idx, n_missing):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"▶️ Render now ({n_missing} stay original)", callback_data=f"mrender_{idx}")],
+        [InlineKeyboardButton("📄 Get JSON of the missing blocks", callback_data=f"mmissing_{idx}")],
+    ])
+
+async def manual_pass1(client, status_msg, user_id, cfg, mj, source_message, file_idx, total_files, input_dir,
+                       job_root, mode_label, total_images, system_instruction):
+    """Pass 1 for one file: detect + OCR, then send the JSON. -> "ok" | "skip" | "abort" (error already shown)."""
+    state_dir = os.path.join(job_root, f"state_{file_idx:03d}")
+    texts_path = os.path.join(job_root, f"texts_{file_idx:03d}.json")
+    base = _manual_base_name(source_message, file_idx)
+    os.makedirs(state_dir, exist_ok=True)
+    job_info = {"token": mj["token"], "file": file_idx, "total_files": total_files, "name": base}
+    cmd, env, report, err = build_comic_command(
+        cfg, input_dir, os.path.join(job_root, f"unused_{file_idx:03d}"), job_root, file_idx, system_instruction,
+        mode="ocr", state_dir=state_dir, texts_out=texts_path, job=job_info, total_files=total_files)
+    if err:
+        await safe_edit(status_msg, f"❌ **Comic-Translate config problem:** {err}")
+        active_jobs.pop(user_id, None)
+        return "abort"
+    label = f"{mode_label} · Manual Pass 1 (OCR)"
+    await safe_edit(status_msg, build_status_text(label, "🔎 Detecting + reading text", file_idx, total_files, 0, total_images, 40),
+                    reply_markup=kb_cancel_only())
+    try:
+        result = await run_engine_subprocess(
+            cmd, env, status_msg, progress_dir=state_dir, progress_exts=(".json",), total_images=total_images,
+            mode_label=label, stage_label="🔎 Detecting + reading text", file_idx=file_idx, total_files=total_files,
+            cancel_check=lambda: (active_jobs.get(user_id) or {}).get("cancel", False), base_pct=40, pct_span=50)
+    except Exception as e:
+        await safe_edit(status_msg, f"❌ Engine error on file {file_idx}/{total_files}: {e}")
+        active_jobs.pop(user_id, None)
+        return "abort"
+    if result["cancelled"]:
+        active_jobs.pop(user_id, None)
+        pending_files.pop(user_id, None)
+        shutil.rmtree(job_root, ignore_errors=True)
+        await safe_edit(status_msg, "🛑 **Cancelled.** Manual job discarded.")
+        return "abort"
+    if result["timed_out"]:
+        await safe_edit(status_msg, f"⏱️ **File {file_idx}/{total_files} stalled for over {ENGINE_STALL_TIMEOUT // 60} min — killed.**\n"
+                                    f"**Last engine output:**\n```\n{(result['tail'] or 'none')[-800:]}\n```")
+        active_jobs.pop(user_id, None)
+        return "abort"
+    if result["returncode"] != 0 or not os.path.exists(texts_path):
+        await safe_edit(status_msg, f"❌ **Engine exited with error on file {file_idx}/{total_files}** "
+                                    f"(code {result['returncode']}):\n```\n{(result['tail'] or 'no output')[-800:]}\n```")
+        active_jobs.pop(user_id, None)
+        return "abort"
+
+    with open(texts_path, encoding="utf-8") as f:
+        data = json.load(f)
+    expected = {b["id"]: b["text"] for p in data["pages"] for b in p["blocks"]}
+    if not expected:
+        await client.send_message(source_message.chat.id,
+                                  f"⚠️ File {file_idx}/{total_files} (`{base}`): no text found, skipped.")
+        return "skip"
+    json_path = os.path.join(job_root, f"{base} - translate.json")
+    shutil.copy(texts_path, json_path)
+    note = comic_report_note(report)
+    await client.send_document(
+        source_message.chat.id, document=json_path,
+        caption=(f"📝 **File {file_idx}/{total_files} · Pass 1 done**\n"
+                 f"🖼 Pages: `{total_images}` · 🔤 Text blocks: `{len(expected)}`{note}\n\n"
+                 f"1️⃣ Give this JSON to your chat model (the instructions are inside it).\n"
+                 f"2️⃣ Send the translated JSON back here as a file.")
+    )
+    mj["files"][file_idx] = {
+        "source_message": source_message, "input_dir": input_dir, "state_dir": state_dir,
+        "total_images": total_images, "json": data, "expected": expected, "tr": {}, "status": "waiting",
+    }
+    return "ok"
+
+async def handle_manual_json(client, message: Message, user_id: int, mj):
+    """The user sent a (translated) JSON while a manual job is waiting."""
+    job_root = mj["job_root"]
+    path = os.path.join(job_root, f"incoming_{secrets.token_hex(3)}.json")
+    await message.download(file_name=path)
+    try:
+        with open(path, "rb") as f:
+            raw = f.read().decode("utf-8-sig", errors="replace")
+    finally:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+    header, trs, note = load_translations_text(raw)
+    if not trs:
+        await message.reply_text(
+            "❌ Couldn't find any translated blocks in that file (" + (note or "no `translation` fields") + ").\n"
+            "Send the JSON your chat model returned - same structure, `translation` filled in.")
+        return
+    idx = pick_manual_file(mj, header, trs)
+    if idx == "stale":
+        await message.reply_text("❌ That JSON belongs to an older job (token mismatch). "
+                                 "Use the JSON file from the current job, or `/cancel` and start again.")
+        return
+    if idx is None:
+        await message.reply_text("❌ Couldn't tell which file this JSON belongs to (block ids don't match). "
+                                 "Make sure the model kept every `id` and the `job` header unchanged.")
+        return
+    entry = mj["files"][idx]
+    if entry["status"] == "done":
+        await message.reply_text(f"ℹ️ File {idx} is already finished and was sent.")
+        return
+    if entry["status"] == "rendering":
+        await message.reply_text(f"⏳ File {idx} is rendering right now - wait for it to finish.")
+        return
+    added = 0
+    for bid, text in trs.items():
+        text = text.strip()
+        if bid in entry["expected"] and text:
+            if entry["tr"].get(bid) != text:
+                added += 1
+            entry["tr"][bid] = text
+    if not added:
+        await message.reply_text(f"❌ No new translated blocks for file {idx} in that JSON "
+                                 f"(empty `translation` fields, or ids don't match).")
+        return
+    missing = manual_missing(entry)
+    total = len(entry["expected"])
+    extra = f"\n⚠️ {note}." if note else ""
+    if missing:
+        await message.reply_text(
+            f"📥 File {idx}: got **{added}** translation(s) - **{total - len(missing)}/{total}** blocks done, "
+            f"**{len(missing)}** missing.{extra}\n\n"
+            f"Send another JSON with the rest, or render now (missing blocks keep their original text).",
+            reply_markup=kb_manual_missing(idx, len(missing)))
+        return
+    status = await message.reply_text(f"📥 File {idx}: all **{total}** blocks translated.{extra}\n🖌 Starting pass 2...")
+    run_job(manual_render_file(client, user_id, idx, status), status, user_id)
+
+async def manual_render_file(client, user_id, idx, status_msg):
+    """Pass 2 for one file: clean + render the user's translations, then send the result."""
+    mj = manual_jobs.get(user_id)
+    entry = mj["files"].get(idx) if mj else None
+    if not entry:
+        await safe_edit(status_msg, "❌ No manual job found. Start again with `/translate`.")
+        return
+    async with mj["lock"]:
+        if entry["status"] == "done":
+            return
+        entry["status"] = "rendering"
+        active_jobs[user_id] = {"cancel": False, "status_msg": status_msg}
+        job_root, total_files, total_images = mj["job_root"], mj["total_files"], entry["total_images"]
+        finished = False
+        label = "Manual · Pass 2 (render)"
+        try:
+            cfg = get_user_config(user_id)
+            if sanitize_cfg_values(cfg):
+                await save_user_config(user_id)
+            out_dir = os.path.join(job_root, "translated", f"file_{idx:03d}")
+            shutil.rmtree(out_dir, ignore_errors=True)
+            os.makedirs(out_dir, exist_ok=True)
+            tr_path = os.path.join(job_root, f"translations_{idx:03d}.json")
+            with open(tr_path, "w", encoding="utf-8") as f:
+                json.dump(entry["tr"], f, ensure_ascii=False)
+            await safe_edit(status_msg, build_status_text(label, "🛠 Preparing engine", idx, total_files, 0, total_images, 30),
+                            reply_markup=kb_cancel_only())
+            setup_err = await ensure_comic_engine()
+            if setup_err:
+                await safe_edit(status_msg, f"❌ **Comic-Translate setup failed:**\n```\n{setup_err[-900:]}\n```")
+                return
+            cmd, env, report, err = build_comic_command(
+                cfg, entry["input_dir"], out_dir, job_root, idx, "", mode="render",
+                state_dir=entry["state_dir"], translations=tr_path, total_files=total_files)
+            if err:
+                await safe_edit(status_msg, f"❌ **Comic-Translate config problem:** {err}")
+                return
+            result = await run_engine_subprocess(
+                cmd, env, status_msg, progress_dir=out_dir, total_images=total_images, mode_label=label,
+                stage_label="🖌 Cleaning + rendering", file_idx=idx, total_files=total_files,
+                cancel_check=lambda: (active_jobs.get(user_id) or {}).get("cancel", False), base_pct=40, pct_span=50)
+            if result["cancelled"]:
+                await safe_edit(status_msg, "🛑 **Render cancelled.** Your translations are kept - tap render again "
+                                            "or send the JSON again. `/cancel` discards the job.",
+                                reply_markup=kb_manual_missing(idx, len(manual_missing(entry))))
+                return
+            if result["timed_out"]:
+                await safe_edit(status_msg, f"⏱️ **Render stalled for over {ENGINE_STALL_TIMEOUT // 60} min — killed.**\n"
+                                            f"```\n{(result['tail'] or 'none')[-800:]}\n```\nSend the JSON again to retry.")
+                return
+            if result["returncode"] != 0:
+                await safe_edit(status_msg, f"❌ **Engine exited with error on file {idx}/{total_files}** "
+                                            f"(code {result['returncode']}):\n```\n{(result['tail'] or 'no output')[-800:]}\n```\n"
+                                            f"Send the JSON again to retry.")
+                return
+            if not [f for f in os.listdir(out_dir) if f.lower().endswith(IMAGE_EXTS)]:
+                await safe_edit(status_msg, f"❌ **File {idx}/{total_files} produced no output.**\n"
+                                            f"```\n{(result['tail'] or 'none')[-500:]}\n```")
+                return
+            await safe_edit(status_msg, build_status_text(label, "📦 Packaging output", idx, total_files, total_images, total_images, 95))
+            n_missing = len(manual_missing(entry))
+            ct_note = comic_report_note(report)
+            if n_missing:
+                ct_note += f"\n⚠️ {n_missing} block(s) had no translation and were left as original"
+            await deliver_output(client, cfg, entry["source_message"], idx, total_files, out_dir, job_root,
+                                 total_images, ct_note)
+            entry["status"] = "done"
+            finished = True
+        except Exception as e:
+            await safe_edit(status_msg, f"❌ **Render failed:** `{type(e).__name__}: {e}`\nSend the JSON again to retry.")
+            return
+        finally:
+            active_jobs.pop(user_id, None)
+            if not finished and entry["status"] == "rendering":
+                entry["status"] = "waiting"
+    left = [i for i, e in mj["files"].items() if e["status"] != "done"]
+    if not left:
+        manual_jobs.pop(user_id, None)
+        shutil.rmtree(job_root, ignore_errors=True)
+        await safe_edit(status_msg, f"✅ **All {len(mj['files'])} file(s) translated and sent!**")
+    else:
+        await safe_edit(status_msg, f"✅ File {idx} done. Still waiting for the translated JSON of file(s): "
+                                    + ", ".join(str(i) for i in sorted(left)))
+
+async def manual_send_missing(client, query, user_id, idx):
+    mj = manual_jobs.get(user_id)
+    entry = mj["files"].get(idx) if mj else None
+    if not entry:
+        await safe_answer(query, "No manual job found.", show_alert=True)
+        return
+    missing = build_missing_json(entry)
+    if not missing["pages"]:
+        await safe_answer(query, "Nothing is missing.", show_alert=True)
+        return
+    base = _manual_base_name(entry["source_message"], idx)
+    path = os.path.join(mj["job_root"], f"{base} - missing blocks.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(missing, f, ensure_ascii=False, indent=1)
+    n = sum(len(p["blocks"]) for p in missing["pages"])
+    await client.send_document(query.message.chat.id, document=path,
+                               caption=f"📄 File {idx}: the {n} block(s) still missing. Translate it and send it back - "
+                                       f"it is merged with what you already sent.")
+
 async def handle_job_cancelled(client, status_msg, user_id, translated_dir, file_idx=None, total_files=None, ordered_map=None):
     paused_jobs[user_id] = {
         "translated_dir": translated_dir,
@@ -2774,24 +2296,5 @@ async def send_partial_results(client, status_msg, user_id):
     paused_jobs.pop(user_id, None)
     pending_files.pop(user_id, None)
 
-def report_engine_compat():
-    """Startup log: which bot settings the installed MangaTranslator core does NOT understand."""
-    help_text = _get_main_help_text()
-    if not help_text:
-        print("[compat] WARNING: could not read `MangaTranslator/main.py --help` - flags will not be sent.", flush=True)
-        return
-    missing = []
-    for key, (flag, vtype) in CLI_MAPPINGS.items():
-        probe = flag if vtype == "val" else flag
-        if probe not in help_text:
-            missing.append(flag)
-    print(f"[compat] engine flags unsupported by this core (skipped automatically): {len(missing)}", flush=True)
-    if missing:
-        print("[compat]   " + " ".join(missing), flush=True)
-
 if __name__ == "__main__":
-    try:
-        report_engine_compat()
-    except Exception as _e:
-        print("[compat] check failed:", _e, flush=True)
     app.run()
