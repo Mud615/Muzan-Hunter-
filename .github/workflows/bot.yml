@@ -38,7 +38,7 @@ jobs:
           path: |
             ct_runtime
             ~/.local/share/ComicTranslate
-          key: ct-${{ runner.os }}-8977b91-v1
+          key: ct-${{ runner.os }}-8977b91-v2
 
       - name: Cache pip
         uses: actions/cache@v4
